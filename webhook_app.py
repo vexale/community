@@ -29,6 +29,9 @@ from admin_handlers import router as admin_router
 from config import BOT_TOKEN, LINKS, PROXY_URL
 from database import init_db, seed_channels, seed_settings
 from handlers import router
+from bridge_handlers import router as bridge_router
+from config import DISCORD_PUBLIC_KEY
+from discord_bridge import handle_interaction, verify_request
 from texts import TEXTS
 
 logging.basicConfig(level=logging.INFO)
@@ -135,6 +138,7 @@ async def _with_bot(
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
         )
         dp = Dispatcher(storage=_fsm_storage)
+        dp.include_router(_copy_router(bridge_router))
         dp.include_router(_copy_router(router))
         dp.include_router(_copy_router(admin_router))
         return await operation(bot, dp, *args)
@@ -200,6 +204,23 @@ def telegram_webhook():
         logger.exception("Failed to process Telegram update")
         return "OK", 200
     return "OK", 200
+
+
+@app.post("/discord")
+def discord_interactions():
+    signature = request.headers.get("X-Signature-Ed25519", "")
+    timestamp = request.headers.get("X-Signature-Timestamp", "")
+    if not DISCORD_PUBLIC_KEY or not verify_request(DISCORD_PUBLIC_KEY, timestamp, signature, request.get_data()):
+        return jsonify(error="Invalid signature"), 401
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Invalid JSON"), 400
+    try:
+        response = handle_interaction(payload)
+        return jsonify(response), 200
+    except Exception:
+        logger.exception("Discord interaction failed")
+        return jsonify(error="Interaction failed"), 500
 
 
 @app.post("/set_webhook")

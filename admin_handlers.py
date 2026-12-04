@@ -1,14 +1,16 @@
 """Owner-only administration for welcome copy, channels, custom links, and broadcasts."""
 
 import asyncio
+import sqlite3
 from html import escape
+from pathlib import Path
 from urllib.parse import urlparse
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, FSInputFile
 
 from config import OWNER_IDS
 from database import (
@@ -60,6 +62,7 @@ def _main_markup() -> InlineKeyboardMarkup:
         [_button("إدارة القنوات / Manage Channels", "admin:channels")],
         [_button("إدارة العناصر والأوامر / Manage Items", "admin:items")],
         [_button("إذاعة للجميع / Broadcast", "admin:broadcast")],
+        [_button("Backup DB", "admin:backup")],
     ])
 
 
@@ -154,6 +157,15 @@ async def admin_navigation(callback: CallbackQuery, state: FSMContext, bot: Bot)
     data, message = callback.data, callback.message
     if data == "admin:back":
         await state.clear(); await callback.answer(); await _show_admin(message); return
+    if data == "admin:backup":
+        db_path = Path(__file__).with_name("community_bot.sqlite3")
+        if not db_path.exists():
+            await callback.answer("Database file not found", show_alert=True); return
+        with sqlite3.connect(str(db_path)) as db:
+            db.execute("PRAGMA wal_checkpoint(FULL)")
+        await callback.answer("Sending backup…")
+        await bot.send_document(callback.from_user.id, FSInputFile(db_path, filename="community_bot.sqlite3"))
+        return
     if data == "admin:channels":
         await state.clear(); await callback.answer(); await _show_channels(message); return
     if data == "admin:channel:list":

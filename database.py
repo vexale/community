@@ -10,20 +10,27 @@ DB_PATH = Path(__file__).with_name("community_bot.sqlite3")
 async def init_db(db_path: str | Path = DB_PATH) -> None:
     """Create the database tables if they do not already exist."""
     async with aiosqlite.connect(str(db_path)) as db:
+        await db.execute("PRAGMA journal_mode=WAL")
         await db.execute("PRAGMA foreign_keys = ON")
+        async with db.execute("PRAGMA table_info(tickets)") as cursor:
+            legacy_columns = {row[1] async for row in cursor}
+        if legacy_columns and "forwarded_msg_id" in legacy_columns:
+            await db.execute("ALTER TABLE tickets RENAME TO telegram_reply_tickets")
+        await db.execute("""CREATE TABLE IF NOT EXISTS tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, tg_user_id INTEGER NOT NULL,
+            tg_username TEXT, plato_id TEXT NOT NULL, category TEXT NOT NULL,
+            original_text TEXT, translated_text TEXT, discord_channel_id INTEGER,
+            discord_message_id INTEGER, status TEXT NOT NULL DEFAULT 'Open',
+            admin_note TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        await db.execute("INSERT OR IGNORE INTO sqlite_sequence(name,seq) VALUES('tickets',100)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS telegram_reply_tickets (
+            forwarded_msg_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL, ticket_type TEXT NOT NULL,
+            PRIMARY KEY (forwarded_msg_id, chat_id))""")
         await db.execute(
             """CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 language TEXT NOT NULL DEFAULT 'en'
-            )"""
-        )
-        await db.execute(
-            """CREATE TABLE IF NOT EXISTS tickets (
-                forwarded_msg_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                ticket_type TEXT NOT NULL,
-                PRIMARY KEY (forwarded_msg_id, chat_id)
             )"""
         )
         await db.execute(
@@ -275,7 +282,7 @@ async def save_ticket(
     """Map a report-channel post (chat ID + message ID) to its target user."""
     async with aiosqlite.connect(str(db_path)) as db:
         await db.execute(
-            """INSERT OR REPLACE INTO tickets
+            """INSERT OR REPLACE INTO telegram_reply_tickets
                (forwarded_msg_id, chat_id, user_id, ticket_type)
                VALUES (?, ?, ?, ?)""",
             (forwarded_msg_id, chat_id, user_id, ticket_type),
@@ -289,9 +296,32 @@ async def get_ticket_user(
     """Return (user_id, ticket_type) for a mapped report-channel post."""
     async with aiosqlite.connect(str(db_path)) as db:
         async with db.execute(
-            """SELECT user_id, ticket_type FROM tickets
+            """SELECT user_id, ticket_type FROM telegram_reply_tickets
                WHERE forwarded_msg_id = ? AND chat_id = ?""",
             (forwarded_msg_id, chat_id),
         ) as cursor:
             row = await cursor.fetchone()
     return (row[0], row[1]) if row else None
+
+
+async def create_discord_ticket(tg_user_id: int, tg_username: str, plato_id: str, category: str, original_text: str, db_path: str | Path = DB_PATH) -> int:
+    async with aiosqlite.connect(str(db_path)) as db:
+        cur = await db.execute("INSERT INTO tickets(tg_user_id,tg_username,plato_id,category,original_text) VALUES(?,?,?,?,?)", (tg_user_id, tg_username, plato_id, category, original_text))
+        await db.commit()
+        return int(cur.lastrowid)
+
+
+async def get_discord_ticket(ticket_id: int, db_path: str | Path = DB_PATH):
+    async with aiosqlite.connect(str(db_path)) as db:
+        async with db.execute("SELECT id,tg_user_id,tg_username,plato_id,category,original_text,translated_text,discord_channel_id,discord_message_id,status,admin_note,created_at FROM tickets WHERE id=?", (ticket_id,)) as cur:
+            return await cur.fetchone()
+
+
+async def update_discord_ticket(ticket_id: int, db_path: str | Path = DB_PATH, **fields) -> None:
+    allowed = {"translated_text", "discord_channel_id", "discord_message_id", "status", "admin_note"}
+    if not fields or not set(fields).issubset(allowed):
+        raise ValueError("unsupported ticket fields")
+    sql = ",".join(f"{name}=?" for name in fields)
+    async with aiosqlite.connect(str(db_path)) as db:
+        await db.execute(f"UPDATE tickets SET {sql} WHERE id=?", (*fields.values(), ticket_id))
+        await db.commit()

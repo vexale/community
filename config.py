@@ -23,6 +23,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 OWNER_IDS = _owner_ids()
 REPORTS_CHANNEL_ID = _optional_int("REPORTS_CHANNEL_ID")
+DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+DISCORD_PUBLIC_KEY = os.getenv("DISCORD_PUBLIC_KEY", "").strip()
+DISCORD_BUGS_CHANNEL_ID = _optional_int("DISCORD_BUGS_CHANNEL_ID") or 0
+DISCORD_SUGGESTIONS_CHANNEL_ID = _optional_int("DISCORD_SUGGESTIONS_CHANNEL_ID") or 0
 
 # Provide full Telegram URLs in the corresponding environment variables.
 LINKS = {
