@@ -1,6 +1,5 @@
 """Sequential Discord support bridge; interactions are authenticated and acknowledged first."""
 import asyncio
-from html import unescape
 import json
 import logging
 import os
@@ -32,6 +31,13 @@ def _proxy_url():
     return mapping["https"] if mapping else None
 
 
+def _retryable_network_error(exc):
+    if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+        return True
+    message = str(exc).lower()
+    return any(marker in message for marker in ("429", "502", "503", "504", "proxy"))
+
+
 async def discord_request(method, path, *, json_data=None, data=None, data_factory=None, headers=None):
     h = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "User-Agent": "CommunitySupportBridge/1.0"}
     if headers:
@@ -43,21 +49,23 @@ async def discord_request(method, path, *, json_data=None, data=None, data_facto
                 request_data = data_factory() if data_factory else data
                 async with session.request(method, API + path, json=json_data, data=request_data, headers=h, proxy=_proxy_url()) as resp:
                     body = await resp.text()
-                    if resp.status in {429, 502, 503, 504} and attempt < 4:
+                    if resp.status in {429, 502, 503, 504}:
+                        if attempt == 4:
+                            raise RuntimeError(f"Discord API {resp.status}: {body[:300]}")
                         retry_after = resp.headers.get("Retry-After", "") if resp.status == 429 else ""
                         try:
-                            delay = max(0.5 * (attempt + 1), float(retry_after))
+                            delay = max(0.4 * (attempt + 1), float(retry_after))
                         except ValueError:
-                            delay = 0.5 * (attempt + 1)
+                            delay = 0.4 * (attempt + 1)
                         await asyncio.sleep(delay)
                         continue
                     if resp.status >= 300:
                         raise RuntimeError(f"Discord API {resp.status}: {body[:300]}")
                     return json.loads(body) if body else None
-        except aiohttp.ClientError:
-            if attempt == 4:
+        except Exception as exc:
+            if not _retryable_network_error(exc) or attempt == 4:
                 raise
-            await asyncio.sleep(0.5 * (attempt + 1))
+            await asyncio.sleep(0.4 * (attempt + 1))
 
 
 def _embed(ticket):
@@ -89,99 +97,45 @@ async def translate_english(text):
     if text.isascii():
         return text
     source_text = text[:4500]
-
     timeout = aiohttp.ClientTimeout(total=20)
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    }
-    primary_params = {
-        "q": source_text,
-        "langpair": "ar|en",
-        "de": "bridge-bot@plato-community.org",
-    }
-    for attempt in range(3):
-        try:
-            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-                async with session.get(
-                    "https://api.mymemory.translated.net/get",
-                    params=primary_params,
-                    proxy=_proxy_url(),
-                ) as response:
-                    if response.status in {429, 502, 503, 504}:
-                        if attempt < 2:
-                            await asyncio.sleep(0.5 * (attempt + 1))
-                            continue
-                        break
-                    if response.status >= 400:
-                        log.warning("MyMemory returned HTTP %s", response.status)
-                        break
-                    payload = await response.json(content_type=None)
-            provider_status = int(payload.get("responseStatus", 200))
-            if provider_status in {429, 502, 503, 504}:
-                if attempt < 2:
-                    await asyncio.sleep(0.5 * (attempt + 1))
-                    continue
-                break
-            if provider_status != 200:
-                log.warning("MyMemory provider status %s", provider_status)
-                break
-            result = unescape(payload.get("responseData", {}).get("translatedText", "")).strip()
-            if result:
-                return result
-            log.warning("MyMemory returned an empty translation")
-            break
-        except aiohttp.ClientError as exc:
-            log.warning("MyMemory attempt %s/3 failed", attempt + 1, exc_info=True)
-            status = getattr(exc, "status", None)
-            if status is not None and status not in {429, 502, 503, 504}:
-                break
-            if attempt < 2:
-                await asyncio.sleep(0.5 * (attempt + 1))
-        except Exception:
-            log.warning("Could not parse the MyMemory translation response", exc_info=True)
-            break
 
-    fallbacks = [
-        (
-            "https://clients5.google.com/translate_a/t",
-            {"client": "dict-chrome-ex", "sl": "auto", "tl": "en", "q": source_text},
-            "chrome",
-        ),
-        (
-            "https://translate.googleapis.com/translate_a/single",
-            {"client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": source_text},
-            "google",
-        ),
-    ]
-    for url, params, service in fallbacks:
-        try:
-            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-                async with session.get(
-                    url,
-                    params=params,
-                    proxy=_proxy_url(),
-                ) as response:
-                    response.raise_for_status()
-                    payload = await response.json(content_type=None)
-            if isinstance(payload, dict):
-                translated = payload.get("sentences", [{}])[0].get("trans", "")
-            elif isinstance(payload, list) and payload:
-                if isinstance(payload[0], str):
-                    translated = payload[0]
-                else:
-                    segments = payload[0] if isinstance(payload[0], list) else []
-                    if segments and isinstance(segments[0], list):
-                        translated = "".join(str(part[0]) for part in segments if part and part[0])
-                    else:
-                        translated = "".join(str(part) for part in segments if isinstance(part, str))
-            else:
-                translated = ""
-            if translated:
-                return translated
-        except Exception:
-            log.warning("%s translation fallback failed", service, exc_info=True)
-    log.warning("All translation services failed; retaining original report text")
-    return source_text
+    async def request_json(url, params, headers=None):
+        for attempt in range(5):
+            try:
+                async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                    async with session.get(url, params=params, proxy=_proxy_url()) as response:
+                        if response.status >= 400:
+                            raise RuntimeError(f"Translation HTTP {response.status}")
+                        return await response.json(content_type=None)
+            except Exception as exc:
+                if not _retryable_network_error(exc) or attempt == 4:
+                    log.warning("Translation request failed: %s", exc)
+                    return None
+                await asyncio.sleep(0.4 * (attempt + 1))
+        return None
+
+    primary = await request_json(
+        "https://ftapi.pythonanywhere.com/translate",
+        {"sl": "ar", "dl": "en", "text": source_text},
+    )
+    if isinstance(primary, dict):
+        translated = primary.get("destination-text")
+        if isinstance(translated, str) and translated.strip():
+            return translated.strip()
+
+    fallback = await request_json(
+        "https://clients5.google.com/translate_a/t",
+        {"client": "at", "sl": "ar", "tl": "en", "q": source_text},
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    if isinstance(fallback, list) and fallback:
+        translated = fallback[0]
+        if isinstance(translated, list) and translated:
+            translated = translated[0]
+        if isinstance(translated, str) and translated.strip():
+            return translated.strip()
+    log.warning("Both translation endpoints failed; retaining original report text")
+    return text
 
 
 async def publish_ticket(ticket_id, category, original, media_bytes=None, filename=None):
@@ -228,10 +182,11 @@ async def _private_message(user_id, text):
             bot = Bot(BOT_TOKEN, session=session)
             await bot.send_message(user_id, text[:4000])
             return
-        except (TelegramRetryAfter, TelegramServerError, TelegramNetworkError, aiohttp.ClientError) as exc:
-            if attempt == 4:
+        except Exception as exc:
+            retryable = isinstance(exc, (TelegramRetryAfter, TelegramServerError, TelegramNetworkError)) or _retryable_network_error(exc)
+            if not retryable or attempt == 4:
                 raise
-            delay = 0.5 * (attempt + 1)
+            delay = 0.4 * (attempt + 1)
             retry_after = getattr(exc, "retry_after", None)
             if retry_after is not None:
                 delay = max(delay, float(retry_after))
