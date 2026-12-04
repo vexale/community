@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from dotenv import load_dotenv
+import aiohttp
 
 # Read local secrets before importing config.py (which reads BOT_TOKEN).
 load_dotenv(Path(__file__).with_name(".env"), override=False)
@@ -20,6 +21,7 @@ load_dotenv(Path(__file__).with_name(".env"), override=False)
 from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError, TelegramServerError
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.types import BotCommand, MenuButtonCommands, Update
@@ -46,6 +48,20 @@ SET_WEBHOOK_SECRET = os.getenv("SET_WEBHOOK_SECRET", "").strip()
 _is_initialized = False
 _project_dir = Path(__file__).resolve().parent
 _fsm_db = _project_dir / "fsm_storage.sqlite3"
+
+
+class RetryingAiohttpSession(AiohttpSession):
+    """Retry transient Telegram API and proxy failures with a fresh session."""
+
+    async def make_request(self, bot, method, timeout=None):
+        for attempt in range(5):
+            try:
+                return await super().make_request(bot, method, timeout=timeout)
+            except (TelegramServerError, TelegramNetworkError, aiohttp.ClientError, OSError):
+                if attempt == 4:
+                    raise
+                await self.close()
+                await asyncio.sleep(0.4 * (attempt + 1))
 
 
 class SQLiteFSMStorage(BaseStorage):
@@ -130,7 +146,7 @@ async def _with_bot(
 ) -> Any:
     """Run a bot operation with resources bound to this asyncio event loop."""
     await _ensure_initialized()
-    session = AiohttpSession(proxy=PROXY_URL or None)
+    session = RetryingAiohttpSession(proxy=PROXY_URL or None)
     try:
         bot = Bot(
             BOT_TOKEN,

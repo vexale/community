@@ -20,20 +20,38 @@ _action_lock = threading.Lock()
 
 
 def proxy_map():
-    return {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+    proxy = (PROXY_URL or "").strip()
+    if proxy and "://" not in proxy:
+        proxy = "http://" + proxy
+    return {"http": proxy, "https": proxy} if proxy else None
 
 
-async def discord_request(method, path, *, json_data=None, data=None, headers=None):
+def _proxy_url():
+    mapping = proxy_map()
+    return mapping["https"] if mapping else None
+
+
+async def discord_request(method, path, *, json_data=None, data=None, data_factory=None, headers=None):
     h = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "User-Agent": "CommunitySupportBridge/1.0"}
     if headers:
         h.update(headers)
     timeout = aiohttp.ClientTimeout(total=25)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.request(method, API + path, json=json_data, data=data, headers=h, proxy=PROXY_URL or None) as resp:
-            body = await resp.text()
-            if resp.status >= 300:
-                raise RuntimeError(f"Discord API {resp.status}: {body[:300]}")
-            return json.loads(body) if body else None
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                request_data = data_factory() if data_factory else data
+                async with session.request(method, API + path, json=json_data, data=request_data, headers=h, proxy=_proxy_url()) as resp:
+                    body = await resp.text()
+                    if resp.status in {502, 503, 504} and attempt < 2:
+                        await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
+                    if resp.status >= 300:
+                        raise RuntimeError(f"Discord API {resp.status}: {body[:300]}")
+                    return json.loads(body) if body else None
+        except aiohttp.ClientError:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(0.4 * (attempt + 1))
 
 
 def _embed(ticket):
@@ -63,7 +81,42 @@ async def translate_english(text):
     if not text:
         return "(media only)"
     from deep_translator import GoogleTranslator
-    return await asyncio.to_thread(GoogleTranslator(source="auto", target="en", proxies=proxy_map()).translate, text[:4500])
+    source_text = text[:4500]
+    for attempt in range(3):
+        try:
+            result = await asyncio.to_thread(
+                GoogleTranslator(source="auto", target="en", proxies=proxy_map()).translate,
+                source_text,
+            )
+            if result:
+                return result
+            raise RuntimeError("GoogleTranslator returned an empty result")
+        except Exception:
+            log.warning("GoogleTranslator attempt %s/3 failed", attempt + 1, exc_info=True)
+            if attempt < 2:
+                await asyncio.sleep(0.4 * (attempt + 1))
+
+    params = {"client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": source_text}
+    timeout = aiohttp.ClientTimeout(total=20)
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    "https://translate.googleapis.com/translate_a/single",
+                    data=params,
+                    proxy=_proxy_url(),
+                ) as response:
+                    response.raise_for_status()
+                    payload = await response.json(content_type=None)
+            translated = "".join(part[0] for part in (payload[0] or []) if part and part[0])
+            if translated:
+                return translated
+            raise RuntimeError("Google Translate fallback returned no text")
+        except Exception:
+            log.warning("Google Translate fallback attempt %s/3 failed", attempt + 1, exc_info=True)
+            if attempt < 2:
+                await asyncio.sleep(0.4 * (attempt + 1))
+    raise RuntimeError("Translation failed through both Google translation methods")
 
 
 async def publish_ticket(ticket_id, category, original, media_bytes=None, filename=None):
@@ -80,10 +133,13 @@ async def publish_ticket(ticket_id, category, original, media_bytes=None, filena
     ticket = await get_discord_ticket(ticket_id)
     payload = {"embeds": [_embed(ticket)], "components": _components(ticket_id)}
     if media_bytes:
-        form = aiohttp.FormData()
-        form.add_field("payload_json", json.dumps(payload), content_type="application/json")
-        form.add_field("files[0]", media_bytes, filename=filename or "attachment.bin", content_type="application/octet-stream")
-        result = await discord_request("POST", f"/channels/{target}/messages", data=form)
+        file_payload = media_bytes.getvalue() if hasattr(media_bytes, "getvalue") else media_bytes
+        def make_form():
+            form = aiohttp.FormData()
+            form.add_field("payload_json", json.dumps(payload), content_type="application/json")
+            form.add_field("files[0]", file_payload, filename=filename or "attachment.bin", content_type="application/octet-stream")
+            return form
+        result = await discord_request("POST", f"/channels/{target}/messages", data_factory=make_form)
     else:
         result = await discord_request("POST", f"/channels/{target}/messages", json_data=payload)
     await update_discord_ticket(ticket_id, discord_channel_id=int(target), discord_message_id=int(result["id"]))
@@ -111,16 +167,39 @@ async def _private_message(user_id, text):
 async def _complete_modal(interaction, content):
     url = f"{API}/webhooks/{interaction['application_id']}/{interaction['token']}/messages/@original"
     timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.patch(url, json={"content": content}, proxy=PROXY_URL or None) as resp:
-            if resp.status >= 300:
-                raise RuntimeError(f"Discord interaction completion failed: {resp.status}")
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.patch(url, json={"content": content}, proxy=_proxy_url()) as resp:
+                    if resp.status in {502, 503, 504} and attempt < 2:
+                        await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
+                    if resp.status >= 300:
+                        raise RuntimeError(f"Discord interaction completion failed: {resp.status}")
+                    return
+        except aiohttp.ClientError:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(0.4 * (attempt + 1))
+
+
+async def _complete_button_with_error(interaction):
+    message = interaction.get("message", {})
+    channel_id = interaction.get("channel_id")
+    message_id = message.get("id")
+    if not channel_id or not message_id:
+        return
+    await discord_request(
+        "PATCH",
+        f"/channels/{channel_id}/messages/{message_id}",
+        json_data={"content": "Could not complete this support action. Please retry."},
+    )
 
 
 async def _process_action(kind, ticket_id, interaction, value=""):
     ticket = await get_discord_ticket(ticket_id)
     if not ticket:
-        return
+        raise LookupError(f"Ticket #{ticket_id} was not found")
     if kind in {"done", "review"}:
         status = "Done" if kind == "done" else "Needs Review"
         await update_discord_ticket(ticket_id, status=status)
@@ -176,14 +255,32 @@ def handle_interaction(payload):
         if action in {"note", "reply"}:
             title = "Add Note" if action == "note" else "Reply to User"
             return {"type": 9, "data": {"custom_id": f"ticketmodal:{action}:{ticket_id}", "title": title, "components": [{"type": 1, "components": [{"type": 4, "custom_id": "text", "label": title, "style": 2, "min_length": 1, "max_length": 1500, "required": True}]}]}}
-        _background(_process_action(action, ticket_id, payload))
+        async def process_button():
+            try:
+                await _process_action(action, ticket_id, payload)
+            except Exception:
+                log.exception("Deferred ticket button action failed")
+                try:
+                    await _complete_button_with_error(payload)
+                except Exception:
+                    log.exception("Could not complete failed ticket button response")
+        _background(process_button())
         return {"type": 6}
     if payload.get("type") == 5 and custom.startswith("ticketmodal:"):
         _, action, raw_id = custom.split(":", 2)
         value = data.get("components", [{}])[0].get("components", [{}])[0].get("value", "")
         async def process_modal():
-            await _process_action(action, int(raw_id), payload, value)
-            await _complete_modal(payload, "Note saved." if action == "note" else "Reply sent privately to the Telegram user.")
+            try:
+                await _process_action(action, int(raw_id), payload, value)
+                content = "Note saved." if action == "note" else "Reply sent privately to the Telegram user."
+            except Exception:
+                log.exception("Deferred ticket modal action failed")
+                content = "The action could not be completed. Please retry."
+            finally:
+                try:
+                    await _complete_modal(payload, content)
+                except Exception:
+                    log.exception("Could not complete deferred ticket modal response")
         _background(process_modal())
         return {"type": 5, "data": {"flags": 64}}
     return {"type": 4, "data": {"content": "Unsupported interaction.", "flags": 64}}
