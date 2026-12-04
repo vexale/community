@@ -6,8 +6,9 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from database import create_discord_ticket, get_language
+from database import create_discord_ticket, get_language, register_user
 from discord_bridge import publish_ticket
+from keyboards import language_keyboard
 from safe_callbacks import safe_answer
 
 router = Router(name="discord-support-bridge")
@@ -15,6 +16,18 @@ router = Router(name="discord-support-bridge")
 class Intake(StatesGroup):
     plato_id = State()
     description = State()
+
+
+@router.message(F.text.startswith("/start"), F.chat.type == "private")
+async def reset_intake_on_start(message: Message, state: FSMContext):
+    await state.clear()
+    await register_user(message.from_user.id)
+    await message.answer(
+        "<b>اختر اللغة / Choose your language</b>",
+        reply_to_message_id=message.message_id,
+        reply_markup=language_keyboard(show_back=False),
+    )
+
 
 @router.callback_query(F.data.in_({"report:bug", "report:suggestion"}))
 async def start_intake(callback: CallbackQuery, state: FSMContext):
