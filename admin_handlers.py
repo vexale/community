@@ -17,6 +17,7 @@ from database import (
     list_channels, list_custom_branches, list_custom_items, move_order,
     set_setting, update_channel, update_custom_branch, update_custom_item,
 )
+from safe_callbacks import safe_answer
 
 router = Router(name="community-admin")
 BACK = "• رجوع •"
@@ -260,7 +261,7 @@ async def admin_navigation(callback: CallbackQuery, state: FSMContext, bot: Bot)
     if data == "admin:broadcast:cancel":
         await state.clear(); await callback.answer(); await _show_admin(message); return
     if data == "admin:broadcast:confirm":
-        await callback.answer("Broadcasting…"); await _send_broadcast(callback, state, bot); return
+        await safe_answer(callback, "Broadcasting…"); await _send_broadcast(callback, state, bot); return
 
 
 @router.message(AdminFlow.welcome, F.text)
@@ -393,8 +394,10 @@ async def _send_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot) 
             await asyncio.sleep(exc.retry_after)
             try:
                 await bot.copy_message(chat_id=user_id, from_chat_id=data["source_chat_id"], message_id=data["source_message_id"]); delivered += 1
-            except TelegramAPIError: failed += 1
-        except TelegramAPIError: failed += 1
-        await asyncio.sleep(0.04)
+            except Exception:
+                failed += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
     await state.clear()
     await callback.message.edit_text(f"اكتمل الإرسال. تم التسليم: {delivered}، فشل: {failed}.\nBroadcast complete. Delivered: {delivered}; failed: {failed}.", reply_markup=_back_markup())

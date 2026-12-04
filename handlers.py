@@ -19,6 +19,7 @@ from keyboards import (
     main_menu_keyboard,
     wizard_keyboard,
 )
+from safe_callbacks import safe_answer
 from texts import TEXTS
 
 router = Router(name="community-handlers")
@@ -101,22 +102,22 @@ async def start_or_language(message: Message, state: FSMContext) -> None:
 async def choose_language(callback: CallbackQuery, state: FSMContext) -> None:
     language = callback.data.split(":", 1)[1]
     if language not in {"ar", "en"}:
-        await callback.answer("Invalid language", show_alert=True)
+        await safe_answer(callback, "Invalid language", show_alert=True)
         return
     await state.clear()
     await set_language(callback.from_user.id, language)
     await register_user(callback.from_user.id, language)
-    await callback.answer()
     welcome = await get_setting(f"welcome_{language}", TEXTS[language]["welcome"])
     await callback.message.edit_text(escape(welcome), reply_markup=continue_keyboard(language))
+    await safe_answer(callback)
 
 
 @router.callback_query(F.data == "nav:continue")
 async def continue_to_main(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     language = await get_language(callback.from_user.id) or "en"
-    await callback.answer()
     await _show_main(callback.message, language)
+    await safe_answer(callback)
 
 
 @router.callback_query(F.data == "nav:language")

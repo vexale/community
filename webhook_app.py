@@ -1,7 +1,7 @@
 """Flask WSGI adapter for the aiogram 3 community bot.
 
 Each WSGI request gets its own asyncio loop, Bot, Dispatcher, and aiohttp
-session. The process-wide MemoryStorage preserves FSM state between requests.
+session. FSM state and processed update IDs are persisted in SQLite.
 """
 
 import asyncio
@@ -21,7 +21,7 @@ from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.types import BotCommand, MenuButtonCommands, Update
 from flask import Flask, abort, jsonify, request
 
@@ -41,9 +41,63 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 SET_WEBHOOK_SECRET = os.getenv("SET_WEBHOOK_SECRET", "").strip()
 
 _is_initialized = False
-# MemoryStorage is loop-independent and keeps the multi-step report wizard state
-# across the fresh Dispatcher instances required for each asyncio.run call.
-_fsm_storage = MemoryStorage()
+_project_dir = Path(__file__).resolve().parent
+_fsm_db = _project_dir / "fsm_storage.sqlite3"
+
+
+class SQLiteFSMStorage(BaseStorage):
+    """Small loop-independent aiogram storage for PythonAnywhere WSGI requests."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    async def _ensure_table(self) -> None:
+        import aiosqlite
+        async with aiosqlite.connect(str(self.path), timeout=30) as db:
+            await db.execute("CREATE TABLE IF NOT EXISTS fsm (storage_key TEXT PRIMARY KEY, state TEXT, data TEXT NOT NULL DEFAULT '{}')")
+            await db.commit()
+
+    @staticmethod
+    def _key(key: StorageKey) -> str:
+        return ":".join(str(getattr(key, part)) for part in ("bot_id", "chat_id", "user_id", "thread_id", "business_connection_id", "destiny"))
+
+    async def get_state(self, key: StorageKey) -> str | None:
+        import aiosqlite
+        await self._ensure_table()
+        async with aiosqlite.connect(str(self.path), timeout=30) as db:
+            async with db.execute("SELECT state FROM fsm WHERE storage_key=?", (self._key(key),)) as cur:
+                row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def set_state(self, key: StorageKey, state: Any = None) -> None:
+        import aiosqlite
+        from aiogram.fsm.state import State
+        await self._ensure_table()
+        value = state.state if isinstance(state, State) else state
+        async with aiosqlite.connect(str(self.path), timeout=30) as db:
+            await db.execute("INSERT INTO fsm(storage_key,state,data) VALUES(?,?, '{}') ON CONFLICT(storage_key) DO UPDATE SET state=excluded.state", (self._key(key), value))
+            await db.commit()
+
+    async def get_data(self, key: StorageKey) -> dict[str, Any]:
+        import aiosqlite, json
+        await self._ensure_table()
+        async with aiosqlite.connect(str(self.path), timeout=30) as db:
+            async with db.execute("SELECT data FROM fsm WHERE storage_key=?", (self._key(key),)) as cur:
+                row = await cur.fetchone()
+        return json.loads(row[0]) if row else {}
+
+    async def set_data(self, key: StorageKey, data: dict[str, Any]) -> None:
+        import aiosqlite, json
+        await self._ensure_table()
+        async with aiosqlite.connect(str(self.path), timeout=30) as db:
+            await db.execute("INSERT INTO fsm(storage_key,state,data) VALUES(?,NULL,?) ON CONFLICT(storage_key) DO UPDATE SET data=excluded.data", (self._key(key), json.dumps(data, ensure_ascii=False)))
+            await db.commit()
+
+    async def close(self) -> None:
+        return None
+
+
+_fsm_storage = SQLiteFSMStorage(_fsm_db)
 
 
 async def _ensure_initialized() -> None:
@@ -112,7 +166,7 @@ application = app
 
 @app.get("/")
 def health_check():
-    return jsonify(status="ok"), 200
+    return "OK", 200
 
 
 @app.post("/webhook")
@@ -124,11 +178,27 @@ def telegram_webhook():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify(error="Expected a JSON Telegram Update"), 400
+    update_id = payload.get("update_id")
+    if not isinstance(update_id, int):
+        return jsonify(error="Missing or invalid update_id"), 400
     try:
+        import aiosqlite
+        async def _claim_update() -> bool:
+            async with aiosqlite.connect(str(_fsm_db), timeout=30) as db:
+                await db.execute("CREATE TABLE IF NOT EXISTS processed_updates (update_id INTEGER PRIMARY KEY, processed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+                try:
+                    await db.execute("INSERT INTO processed_updates(update_id) VALUES (?)", (update_id,))
+                except aiosqlite.IntegrityError:
+                    return False
+                await db.execute("DELETE FROM processed_updates WHERE update_id < ?", (update_id - 10000,))
+                await db.commit()
+                return True
+        if not asyncio.run(_claim_update()):
+            return "OK", 200
         asyncio.run(_with_bot(_feed_update, payload))
     except Exception:
         logger.exception("Failed to process Telegram update")
-        return jsonify(error="Update processing failed"), 500
+        return "OK", 200
     return "OK", 200
 
 
