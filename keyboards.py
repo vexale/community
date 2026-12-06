@@ -30,7 +30,6 @@ def main_menu_keyboard(language: str, channels: list[tuple[int, str, str, int]] 
     builder.row(InlineKeyboardButton(text=t["bugs"], callback_data="report:bug"))
     builder.row(InlineKeyboardButton(text=t["suggestions"], callback_data="report:suggestion"))
     builder.row(InlineKeyboardButton(text=t["general"], callback_data="report:general"))
-    builder.row(InlineKeyboardButton(text=t["confidential_report"], callback_data="report:confidential"))
     builder.row(InlineKeyboardButton(text=t["language"], callback_data="nav:language"))
     return builder.as_markup()
 
