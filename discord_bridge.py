@@ -11,7 +11,7 @@ import aiohttp
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
-from config import DISCORD_BOT_TOKEN, DISCORD_BUGS_CHANNEL_ID, DISCORD_PUBLIC_KEY, DISCORD_SUGGESTIONS_CHANNEL_ID, PROXY_URL
+from config import DISCORD_BOT_TOKEN, DISCORD_BUGS_CHANNEL_ID, DISCORD_GENERAL_CHANNEL_ID, DISCORD_PUBLIC_KEY, DISCORD_SUGGESTIONS_CHANNEL_ID, PROXY_URL
 from database import create_discord_ticket, get_discord_ticket, update_discord_ticket
 
 log = logging.getLogger(__name__)
@@ -79,15 +79,16 @@ def _embed(ticket):
     ]
     if note:
         fields.append({"name": "Admin Note", "value": note[:1024], "inline": False})
-    return {"title": f"{'Bug Report' if category == 'bug' else 'Suggestion'} · #{tid}", "color": 0x5865F2, "fields": fields, "timestamp": created}
+    title = {"bug": "Bug Report", "suggestion": "Suggestion", "general": "General Report"}.get(category, "Support Report")
+    return {"title": f"{title} · #{tid}", "color": 0x5865F2, "fields": fields, "timestamp": created}
 
 
 def _components(ticket_id):
     return [{"type": 1, "components": [
-        {"type": 2, "style": 3, "label": "✅ Done", "custom_id": f"ticket:done:{ticket_id}"},
-        {"type": 2, "style": 2, "label": "🔍 Needs Review", "custom_id": f"ticket:review:{ticket_id}"},
-        {"type": 2, "style": 2, "label": "📝 Add Note", "custom_id": f"ticket:note:{ticket_id}"},
-        {"type": 2, "style": 1, "label": "💬 Reply", "custom_id": f"ticket:reply:{ticket_id}"},
+        {"type": 2, "style": 3, "label": "Done", "custom_id": f"ticket:done:{ticket_id}"},
+        {"type": 2, "style": 2, "label": "Needs Review", "custom_id": f"ticket:review:{ticket_id}"},
+        {"type": 2, "style": 2, "label": "Add Note", "custom_id": f"ticket:note:{ticket_id}"},
+        {"type": 2, "style": 1, "label": "Reply", "custom_id": f"ticket:reply:{ticket_id}"},
     ]}]
 
 
@@ -139,7 +140,11 @@ async def translate_english(text):
 
 
 async def publish_ticket(ticket_id, category, original, media_bytes=None, filename=None):
-    target = DISCORD_BUGS_CHANNEL_ID if category == "bug" else DISCORD_SUGGESTIONS_CHANNEL_ID
+    target = {
+        "bug": DISCORD_BUGS_CHANNEL_ID,
+        "suggestion": DISCORD_SUGGESTIONS_CHANNEL_ID,
+        "general": DISCORD_GENERAL_CHANNEL_ID,
+    }.get(category)
     if not target or not DISCORD_BOT_TOKEN:
         raise RuntimeError("Discord channel or bot token is not configured")
     translated = original

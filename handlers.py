@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from config import REPORTS_CHANNEL_ID
 from database import (
-    get_custom_item, get_language, get_setting, get_ticket_user, list_channels,
+    get_custom_item, get_language, get_setting, get_ticket_user,
     list_custom_branches, list_custom_items, register_user, save_ticket, set_language,
 )
 from keyboards import (
@@ -51,10 +51,9 @@ def _has_media(message: Message) -> bool:
 
 
 async def _show_main(message: Message, language: str) -> None:
-    channels = await list_channels()
     items = await list_custom_items()
     await message.edit_text(
-        _main_text(language), reply_markup=main_menu_keyboard(language, channels, items)
+        _main_text(language), reply_markup=main_menu_keyboard(language, items=items)
     )
 
 

@@ -11,8 +11,9 @@ from aiogram.types import BotCommand, MenuButtonCommands
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from admin_handlers import router as admin_router
-from config import BOT_TOKEN, LINKS, PROXY_URL
-from database import init_db, seed_channels, seed_settings
+from config import BOT_TOKEN, PROXY_URL
+from database import init_db, seed_settings
+from bridge_handlers import router as bridge_router
 from handlers import router
 from texts import TEXTS
 
@@ -23,7 +24,6 @@ async def main() -> None:
 
     logging.basicConfig(level=logging.INFO)
     await init_db()
-    await seed_channels([(key, value) for key, value in LINKS.items() if value])
     await seed_settings({
         "welcome_ar": TEXTS["ar"]["welcome"],
         "welcome_en": TEXTS["en"]["welcome"],
@@ -35,6 +35,7 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(bridge_router)
     dp.include_router(router)
     dp.include_router(admin_router)
     try:

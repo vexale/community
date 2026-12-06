@@ -3,15 +3,16 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from config import LINKS
 from texts import TEXTS
+
+PLATO_COMMUNITY_URL = "https://t.me/PlatoTele"
 
 
 def language_keyboard(show_back: bool = True, back_language: str = "en") -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
-        InlineKeyboardButton(text="🇸🇦 العربية", callback_data="language:ar"),
-        InlineKeyboardButton(text="🇺🇸 English", callback_data="language:en"),
+        InlineKeyboardButton(text="العربية", callback_data="language:ar"),
+        InlineKeyboardButton(text="English", callback_data="language:en"),
     )
     if show_back:
         back_text = "• رجوع •" if back_language == "ar" else "• Back •"
@@ -22,19 +23,15 @@ def language_keyboard(show_back: bool = True, back_language: str = "en") -> Inli
 def main_menu_keyboard(language: str, channels: list[tuple[int, str, str, int]] | None = None, items: list[tuple[int, str, str, str | None, int]] | None = None) -> InlineKeyboardMarkup:
     t = TEXTS[language]["buttons"]
     builder = InlineKeyboardBuilder()
-    default_titles = {
-        "folder_link": "folder", "new_updates_link": "updates",
-        "rules_guide_link": "rules_guide", "polls_link": "polls",
-    }
-    for _channel_id, title, url, _position in channels or []:
-        label = t.get(default_titles.get(title, ""), title)
-        builder.row(InlineKeyboardButton(text=label, url=url))
+    builder.row(InlineKeyboardButton(text=t["plato_community"], url=PLATO_COMMUNITY_URL))
+    # Custom items include the existing Platopedia, Werepedia, Monsterpedia, and Plato AR links.
     for item_id, title, _mode, _url, _order in items or []:
         builder.row(InlineKeyboardButton(text=title, callback_data=f"item:open:{item_id}"))
-    builder.row(InlineKeyboardButton(text=t['report_bug'], callback_data="report:bug"))
-    builder.row(InlineKeyboardButton(text=t['confidential_report'], callback_data="report:confidential"))
-    builder.row(InlineKeyboardButton(text=t['suggestion'], callback_data="report:suggestion"))
-    builder.row(InlineKeyboardButton(text=t['language'], callback_data="nav:language"))
+    builder.row(InlineKeyboardButton(text=t["bugs"], callback_data="report:bug"))
+    builder.row(InlineKeyboardButton(text=t["suggestions"], callback_data="report:suggestion"))
+    builder.row(InlineKeyboardButton(text=t["general"], callback_data="report:general"))
+    builder.row(InlineKeyboardButton(text=t["confidential_report"], callback_data="report:confidential"))
+    builder.row(InlineKeyboardButton(text=t["language"], callback_data="nav:language"))
     return builder.as_markup()
 
 
@@ -45,17 +42,8 @@ def continue_keyboard(language: str) -> InlineKeyboardMarkup:
     ]])
 
 
-def text_key_index(key: str) -> str:
-    return {
-        "folder_link": "",
-        "new_updates_link": "",
-        "rules_guide_link": "",
-        "polls_link": "",
-    }[key]
-
-
 def back_keyboard(language: str, extra_buttons: list[tuple[str, str]] | None = None) -> InlineKeyboardMarkup:
-    """Return a submenu keyboard with the required localized styled back button."""
+    """Return a submenu keyboard with a localized back button."""
     builder = InlineKeyboardBuilder()
     for text, callback_data in extra_buttons or []:
         builder.row(InlineKeyboardButton(text=text, callback_data=callback_data))
@@ -68,7 +56,7 @@ def bug_platform_keyboard(language: str) -> InlineKeyboardMarkup:
     t = TEXTS[language]["buttons"]
     return back_keyboard(
         language,
-        [(f"🤖 {t['report_android']}", "bug:android"), (f"🍎 {t['report_ios']}", "bug:ios")],
+        [(t["report_android"], "bug:android"), (t["report_ios"], "bug:ios")],
     )
 
 

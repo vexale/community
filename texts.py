@@ -1,19 +1,16 @@
-"""Editable bilingual copy used by the Telegram bot (Arabic / English)."""
+"""Editable bilingual copy used by the community support bot (Arabic / English)."""
 
 TEXTS = {
     "en": {
         "welcome": "Welcome to the community support bot. Choose an option below.",
-        "rules_guide": "Community Rules & Guide\n\n1. Be respectful to other members.\n2. Keep discussions relevant and constructive.\n3. Do not share private information or spam.\n4. Use the report options to contact the support team.",
         "buttons": {
-            "folder": "Community folder",
-            "updates": "New updates",
-            "rules_guide": "Rules & Guide",
-            "polls": "Polls",
-            "report_bug": "Report a bug",
+            "plato_community": "Plato Community",
+            "bugs": "Bugs",
+            "suggestions": "Suggestions",
+            "general": "General",
             "report_android": "Android",
             "report_ios": "iOS",
-            "confidential_report": "Confidential report",
-            "suggestion": "Send a suggestion",
+            "confidential_report": "Secret Report",
             "language": "Language",
             "english": "English",
             "arabic": "العربية",
@@ -26,17 +23,14 @@ TEXTS = {
     },
     "ar": {
         "welcome": "أهلًا بك في بوت دعم المجتمع. اختر أحد الخيارات أدناه.",
-        "rules_guide": "قواعد المجتمع والإرشادات\n\n١. احترم جميع الأعضاء.\n٢. اجعل النقاشات مفيدة ومرتبطة بالمجتمع.\n٣. يُمنع نشر المعلومات الخاصة أو الرسائل المزعجة.\n٤. استخدم خيارات الإبلاغ للتواصل مع فريق الدعم.",
         "buttons": {
-            "folder": "مجلد المجتمع",
-            "updates": "آخر التحديثات",
-            "rules_guide": "القواعد والإرشادات",
-            "polls": "استطلاعات الرأي",
-            "report_bug": "الإبلاغ عن مشكلة تقنية",
+            "plato_community": "مجتمع بلاتو",
+            "bugs": "المشاكل التقنية",
+            "suggestions": "الاقتراحات",
+            "general": "عام",
             "report_android": "أندرويد",
             "report_ios": "iOS",
             "confidential_report": "بلاغ سري",
-            "suggestion": "إرسال اقتراح",
             "language": "اللغة",
             "english": "English",
             "arabic": "العربية",

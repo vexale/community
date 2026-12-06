@@ -54,6 +54,13 @@ async def init_db(db_path: str | Path = DB_PATH) -> None:
             await db.execute("ALTER TABLE channels ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
             await db.execute("UPDATE channels SET sort_order = COALESCE(position, 0)")
         await db.execute(
+            "DELETE FROM channels WHERE LOWER(TRIM(title)) IN (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "folder_link", "new_updates_link", "rules_guide_link", "polls_link",
+                "مجلد المجتمع", "آخر التحديثات", "القواعد والإرشادات", "استطلاعات الرأي",
+            ),
+        )
+        await db.execute(
             """CREATE TABLE IF NOT EXISTS custom_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,

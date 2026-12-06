@@ -27,11 +27,4 @@ DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 DISCORD_PUBLIC_KEY = os.getenv("DISCORD_PUBLIC_KEY", "").strip()
 DISCORD_BUGS_CHANNEL_ID = _optional_int("DISCORD_BUGS_CHANNEL_ID") or 0
 DISCORD_SUGGESTIONS_CHANNEL_ID = _optional_int("DISCORD_SUGGESTIONS_CHANNEL_ID") or 0
-
-# Provide full Telegram URLs in the corresponding environment variables.
-LINKS = {
-    "folder_link": os.getenv("FOLDER_LINK", "").strip(),
-    "new_updates_link": os.getenv("NEW_UPDATES_LINK", "").strip(),
-    "rules_guide_link": os.getenv("RULES_GUIDE_LINK", "").strip(),
-    "polls_link": os.getenv("POLLS_LINK", "").strip(),
-}
+DISCORD_GENERAL_CHANNEL_ID = _optional_int("DISCORD_GENERAL_CHANNEL_ID") or 0

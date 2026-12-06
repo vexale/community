@@ -28,8 +28,8 @@ from aiogram.types import BotCommand, MenuButtonCommands, Update
 from flask import Flask, abort, jsonify, request
 
 from admin_handlers import router as admin_router
-from config import BOT_TOKEN, LINKS, PROXY_URL
-from database import init_db, seed_channels, seed_settings
+from config import BOT_TOKEN, PROXY_URL
+from database import init_db, seed_settings
 from handlers import router
 from bridge_handlers import router as bridge_router
 from config import DISCORD_PUBLIC_KEY
@@ -128,7 +128,6 @@ async def _ensure_initialized() -> None:
         raise RuntimeError("Set BOT_TOKEN in the local .env or PythonAnywhere environment.")
 
     await init_db()
-    await seed_channels([(key, value) for key, value in LINKS.items() if value])
     await seed_settings({
         "welcome_ar": TEXTS["ar"]["welcome"],
         "welcome_en": TEXTS["en"]["welcome"],
