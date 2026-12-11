@@ -23,15 +23,46 @@ def language_keyboard(show_back: bool = True, back_language: str = "en") -> Inli
 def main_menu_keyboard(language: str, channels: list[tuple[int, str, str, int]] | None = None, items: list[tuple[int, str, str, str | None, int]] | None = None) -> InlineKeyboardMarkup:
     t = TEXTS[language]["buttons"]
     builder = InlineKeyboardBuilder()
+
+    # One full-width community link at the top.
     builder.row(InlineKeyboardButton(text=t["plato_community"], url=PLATO_COMMUNITY_URL))
-    # Custom items include the existing Platopedia, Werepedia, Monsterpedia, and Plato AR links.
-    for item_id, title, _mode, _url, _order in items or []:
-        builder.row(InlineKeyboardButton(text=title, callback_data=f"item:open:{item_id}"))
-    builder.row(InlineKeyboardButton(text=t["bugs"], callback_data="report:bug"))
-    builder.row(InlineKeyboardButton(text=t["suggestions"], callback_data="report:suggestion"))
-    builder.row(InlineKeyboardButton(text=t["general"], callback_data="report:general"))
-    builder.row(InlineKeyboardButton(text=t["language"], callback_data="nav:language"))
+
+    # Three primary report routes share a row.
+    builder.row(
+        InlineKeyboardButton(text=t["bugs"], callback_data="report:bug"),
+        InlineKeyboardButton(text=t["suggestions"], callback_data="report:suggestion"),
+        InlineKeyboardButton(text=t["general"], callback_data="report:general"),
+    )
+
+    # list_custom_items() is already ordered by sort_order; preserve it in pairs.
+    ordered_items = items or []
+    for index in range(0, len(ordered_items), 2):
+        pair = ordered_items[index:index + 2]
+        builder.row(*[
+            InlineKeyboardButton(text=title, callback_data=f"item:open:{item_id}")
+            for item_id, title, _mode, _url, _order in pair
+        ])
+
+    # Developer note and language controls share the bottom row.
+    builder.row(
+        InlineKeyboardButton(text=t["note_to_dev"], callback_data="report:dev_note"),
+        InlineKeyboardButton(text=t["language"], callback_data="nav:language"),
+    )
     return builder.as_markup()
+
+
+def flow_back_keyboard(language: str) -> InlineKeyboardMarkup:
+    label = "رجوع" if language == "ar" else "Back"
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=label, callback_data="nav:main")
+    ]])
+
+
+def main_menu_return_keyboard(language: str) -> InlineKeyboardMarkup:
+    label = "القائمة الرئيسية" if language == "ar" else "Main Menu"
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=label, callback_data="nav:main")
+    ]])
 
 
 def continue_keyboard(language: str) -> InlineKeyboardMarkup:

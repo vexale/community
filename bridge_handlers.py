@@ -1,18 +1,24 @@
-"""Telegram intake wizard for Discord-routed support tickets."""
+"""Telegram intake wizard for Discord-routed reports and anonymous dev notes."""
 from html import escape
 from io import BytesIO
 import logging
 
 from aiogram import F, Bot, Router
+from aiogram.enums import ParseMode
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from config import REPORTS_CHANNEL_ID
-from database import create_discord_ticket, get_language, register_user
+from config import DEV_NOTE_CHANNEL_ID, REPORTS_CHANNEL_ID
+from database import create_discord_ticket, get_language, list_custom_items, register_user, save_ticket
 from discord_bridge import publish_ticket
-from handlers import _post_anonymous_report
-from keyboards import language_keyboard
+from handlers import _main_text, _post_anonymous_report
+from keyboards import (
+    flow_back_keyboard,
+    main_menu_keyboard,
+    main_menu_return_keyboard,
+)
 from safe_callbacks import safe_answer
 
 log = logging.getLogger(__name__)
@@ -22,71 +28,114 @@ router = Router(name="discord-support-bridge")
 class Intake(StatesGroup):
     plato_id = State()
     description = State()
+    dev_note = State()
+
+
+NOTE_TO_DEV_PROMPTS = {
+    "ar": "اكتب رسالتك أو اقتراحك للمطور مباشرة (يمكنك إرفاق صورة أو فيديو):\n\nللتواصل عبر ديسكورد، أضف اليوزر: <code>nvo.user</code>",
+    "en": "Type your message or note for the developer directly (you may attach a photo or video):\n\nTo reach out on Discord, add username: <code>nvo.user</code>",
+}
+
+
+def _submission_media(message: Message) -> tuple[str | None, str | None]:
+    if message.photo:
+        return message.photo[-1].file_id, "report.jpg"
+    if message.video:
+        return message.video.file_id, message.video.file_name or "report.mp4"
+    if message.document and (message.document.mime_type or "").startswith(("image/", "video/")):
+        return message.document.file_id, message.document.file_name or "report.bin"
+    return None, None
+
+
+async def _send_main_menu(message: Message, language: str) -> None:
+    items = await list_custom_items()
+    await message.answer(
+        _main_text(language),
+        reply_markup=main_menu_keyboard(language, items=items),
+    )
 
 
 @router.message(F.text.startswith("/start"), F.chat.type == "private")
 async def reset_intake_on_start(message: Message, state: FSMContext):
     await state.clear()
     await register_user(message.from_user.id)
-    await message.answer(
-        "<b>اختر اللغة / Choose your language</b>",
-        reply_to_message_id=message.message_id,
-        reply_markup=language_keyboard(show_back=False),
-    )
+    language = await get_language(message.from_user.id) or "en"
+    await _send_main_menu(message, language)
+
+
+@router.message(
+    StateFilter(Intake.plato_id, Intake.description, Intake.dev_note),
+    F.text.startswith("/"),
+    F.chat.type == "private",
+)
+async def clear_intake_for_command(message: Message, state: FSMContext):
+    """Never let a slash command become a Plato ID, report body, or dev note."""
+    await state.clear()
+    language = await get_language(message.from_user.id) or "en"
+    await _send_main_menu(message, language)
 
 
 @router.callback_query(F.data.in_({"report:bug", "report:suggestion", "report:general"}))
 async def start_intake(callback: CallbackQuery, state: FSMContext):
-    lang = await get_language(callback.from_user.id) or "en"
+    language = await get_language(callback.from_user.id) or "en"
     category = callback.data.split(":", 1)[1]
     await state.clear()
-    await state.update_data(category=category, language=lang)
+    await state.update_data(category=category, language=language)
     await state.set_state(Intake.plato_id)
     await safe_answer(callback)
-    await callback.message.edit_text("أرسل Plato ID الخاص بك:" if lang == "ar" else "Please enter your Plato ID:")
+    await callback.message.edit_text(
+        "أرسل Plato ID الخاص بك:" if language == "ar" else "Please enter your Plato ID:",
+        reply_markup=flow_back_keyboard(language),
+    )
 
 
-@router.message(Intake.plato_id, F.chat.type == "private")
+@router.message(Intake.plato_id, F.chat.type == "private", ~F.text.startswith("/"))
 async def receive_plato(message: Message, state: FSMContext):
-    lang = (await state.get_data()).get("language", "en")
+    language = (await state.get_data()).get("language", "en")
     if not message.text or len(message.text.strip()) > 100:
-        await message.answer("أرسل Plato ID نصيًا (حتى 100 حرف)." if lang == "ar" else "Send your Plato ID as text (up to 100 characters).")
+        await message.answer(
+            "أرسل Plato ID نصيًا (حتى 100 حرف)." if language == "ar" else "Send your Plato ID as text (up to 100 characters).",
+            reply_markup=flow_back_keyboard(language),
+        )
         return
     await state.update_data(plato_id=message.text.strip())
     await state.set_state(Intake.description)
-    await message.answer("أرسل وصف البلاغ كنص، ويمكنك إرفاق صورة/فيديو." if lang == "ar" else "Send the report description; you may attach a photo/video with it.")
+    await message.answer(
+        "أرسل وصف البلاغ كنص، ويمكنك إرفاق صورة/فيديو." if language == "ar" else "Send the report description; you may attach a photo/video with it.",
+        reply_markup=flow_back_keyboard(language),
+    )
 
 
-@router.message(Intake.description, F.chat.type == "private")
+@router.message(Intake.description, F.chat.type == "private", ~F.text.startswith("/"))
 async def receive_description(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
-    lang = data.get("language", "en")
+    language = data.get("language", "en")
     text = (message.text or message.caption or "").strip()
-    media = None
-    filename = None
-    file_id = None
-    if message.photo:
-        file_id, filename = message.photo[-1].file_id, "report.jpg"
-    elif message.video:
-        file_id, filename = message.video.file_id, message.video.file_name or "report.mp4"
-    elif message.document and (message.document.mime_type or "").startswith(("image/", "video/")):
-        file_id, filename = message.document.file_id, message.document.file_name or "report.bin"
+    file_id, filename = _submission_media(message)
     if not text and not file_id:
-        await message.answer("أرسل وصفًا نصيًا أو صورة/فيديو مع تعليق." if lang == "ar" else "Please send text or a photo/video with a caption.")
+        await message.answer(
+            "أرسل وصفًا نصيًا أو صورة/فيديو مع تعليق." if language == "ar" else "Please send text or a photo/video with a caption.",
+            reply_markup=flow_back_keyboard(language),
+        )
         return
     if not REPORTS_CHANNEL_ID:
-        await message.answer("وجهة التقارير غير مضبوطة." if lang == "ar" else "The Telegram reports channel is not configured.")
+        await message.answer("وجهة التقارير غير مضبوطة." if language == "ar" else "The Telegram reports channel is not configured.")
         await state.clear()
         return
 
     try:
+        media = None
         if file_id:
             media = BytesIO()
             await bot.download(file_id, destination=media)
             media.seek(0)
         category = data["category"]
         ticket_id = await create_discord_ticket(
-            message.from_user.id, message.from_user.username or "", data["plato_id"], category, text
+            message.from_user.id,
+            message.from_user.username or "",
+            data["plato_id"],
+            category,
+            text,
         )
         await publish_ticket(ticket_id, category, text, media, filename)
         category_label = {
@@ -94,18 +143,80 @@ async def receive_description(message: Message, state: FSMContext, bot: Bot):
             "suggestion": ("اقتراح", "Suggestion"),
             "general": ("بلاغ عام", "General report"),
         }[category]
-        content = escape(text or "(media attached)")
         card = (
-            f"<b>{category_label[0] if lang == 'ar' else category_label[1]} · #{ticket_id}</b>\n"
+            f"<b>{category_label[0] if language == 'ar' else category_label[1]} · #{ticket_id}</b>\n"
             f"<b>Plato ID:</b> {escape(data['plato_id'])}\n"
-            f"<b>{'الوصف' if lang == 'ar' else 'Description'}:</b> {content}"
+            f"<b>{'الوصف' if language == 'ar' else 'Description'}:</b> {escape(text or '(media attached)')}"
         )
         await _post_anonymous_report(bot, message, card, category)
     except Exception:
         log.exception("Could not complete Discord/Telegram delivery for a report")
-        await message.answer("تعذر الإرسال إلى وجهات الدعم حاليًا. حاول مجددًا لاحقًا." if lang == "ar" else "Submission could not be delivered to the support channels. Please try again later.")
         await state.clear()
+        await message.answer(
+            "تعذر الإرسال إلى وجهات الدعم حاليًا. حاول مجددًا لاحقًا." if language == "ar" else "Submission could not be delivered to the support channels. Please try again later.",
+            reply_markup=main_menu_return_keyboard(language),
+        )
         return
 
-    await message.answer((f"تم إرسال البلاغ #{ticket_id} إلى فريق الدعم، شكرًا لك." if lang == "ar" else f"Your ticket #{ticket_id} was sent to the support team. Thank you."))
     await state.clear()
+    await message.answer(
+        f"تم إرسال البلاغ #{ticket_id} إلى فريق الدعم، شكرًا لك." if language == "ar" else f"Your ticket #{ticket_id} was sent to the support team. Thank you.",
+        reply_markup=main_menu_return_keyboard(language),
+    )
+
+
+@router.callback_query(F.data == "report:dev_note")
+async def start_dev_note(callback: CallbackQuery, state: FSMContext):
+    language = await get_language(callback.from_user.id) or "en"
+    await state.clear()
+    await state.update_data(language=language)
+    await state.set_state(Intake.dev_note)
+    await safe_answer(callback)
+    await callback.message.edit_text(
+        NOTE_TO_DEV_PROMPTS[language],
+        parse_mode=ParseMode.HTML,
+        reply_markup=flow_back_keyboard(language),
+    )
+
+
+@router.message(Intake.dev_note, F.chat.type == "private", ~F.text.startswith("/"))
+async def receive_dev_note(message: Message, state: FSMContext, bot: Bot):
+    language = (await state.get_data()).get("language", "en")
+    file_id, _filename = _submission_media(message)
+    if not message.text and not message.caption and not file_id:
+        await message.answer(
+            NOTE_TO_DEV_PROMPTS[language],
+            parse_mode=ParseMode.HTML,
+            reply_markup=flow_back_keyboard(language),
+        )
+        return
+
+    target_channel_id = DEV_NOTE_CHANNEL_ID or REPORTS_CHANNEL_ID
+    if not target_channel_id:
+        await state.clear()
+        await message.answer(
+            "وجهة رسائل المطور غير مضبوطة." if language == "ar" else "The developer-note channel is not configured.",
+            reply_markup=main_menu_return_keyboard(language),
+        )
+        return
+
+    try:
+        # Both the label and copied content are bot-authored posts, mapped for replies.
+        label_post = await bot.send_message(target_channel_id, "#NoteToDev")
+        await save_ticket(label_post.message_id, target_channel_id, message.from_user.id, "dev_note")
+        copied_post = await bot.copy_message(target_channel_id, message.chat.id, message.message_id)
+        await save_ticket(copied_post.message_id, target_channel_id, message.from_user.id, "dev_note")
+    except Exception:
+        log.exception("Could not deliver anonymous developer note")
+        await state.clear()
+        await message.answer(
+            "تعذر إرسال رسالتك للمطور حاليًا. حاول مجددًا لاحقًا." if language == "ar" else "Could not send your note to the developer right now. Please try again later.",
+            reply_markup=main_menu_return_keyboard(language),
+        )
+        return
+
+    await state.clear()
+    await message.answer(
+        "تم إرسال رسالتك للمطور بنجاح." if language == "ar" else "Your message was sent to the developer.",
+        reply_markup=main_menu_return_keyboard(language),
+    )

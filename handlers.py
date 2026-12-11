@@ -7,7 +7,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from config import REPORTS_CHANNEL_ID
+from config import DEV_NOTE_CHANNEL_ID, REPORTS_CHANNEL_ID
 from database import (
     get_custom_item, get_language, get_setting, get_ticket_user,
     list_custom_branches, list_custom_items, register_user, save_ticket, set_language,
@@ -289,11 +289,13 @@ async def receive_private_submission(message: Message, state: FSMContext, bot: B
 @router.channel_post()
 async def relay_channel_reply(message: Message, bot: Bot) -> None:
     """Relay a direct reply to a mapped report post without exposing channel admins."""
-    if not REPORTS_CHANNEL_ID or message.chat.id != REPORTS_CHANNEL_ID:
+    dev_note_channel_id = DEV_NOTE_CHANNEL_ID or REPORTS_CHANNEL_ID
+    allowed_channel_ids = {channel_id for channel_id in (REPORTS_CHANNEL_ID, dev_note_channel_id) if channel_id}
+    if message.chat.id not in allowed_channel_ids:
         return
     if message.reply_to_message is None:
         return
-    ticket = await get_ticket_user(message.reply_to_message.message_id, REPORTS_CHANNEL_ID)
+    ticket = await get_ticket_user(message.reply_to_message.message_id, message.chat.id)
     if not ticket:
         return
     target_user_id, _ticket_type = ticket
@@ -304,4 +306,4 @@ async def relay_channel_reply(message: Message, bot: Bot) -> None:
         )
     else:
         await bot.send_message(target_user_id, "<b>Support Team</b>")
-        await bot.copy_message(target_user_id, REPORTS_CHANNEL_ID, message.message_id)
+        await bot.copy_message(target_user_id, message.chat.id, message.message_id)
