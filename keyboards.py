@@ -58,6 +58,15 @@ def flow_back_keyboard(language: str) -> InlineKeyboardMarkup:
     ]])
 
 
+def note_to_dev_keyboard(language: str) -> InlineKeyboardMarkup:
+    discord_label = "مراسلة المطور على ديسكورد" if language == "ar" else "Message Dev on Discord"
+    back_label = "رجوع" if language == "ar" else "Back"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=discord_label, url="https://discord.com/users/1571504296766472416")],
+        [InlineKeyboardButton(text=back_label, callback_data="nav:main")],
+    ])
+
+
 def main_menu_return_keyboard(language: str) -> InlineKeyboardMarkup:
     label = "القائمة الرئيسية" if language == "ar" else "Main Menu"
     return InlineKeyboardMarkup(inline_keyboard=[[

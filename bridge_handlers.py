@@ -18,6 +18,7 @@ from keyboards import (
     flow_back_keyboard,
     main_menu_keyboard,
     main_menu_return_keyboard,
+    note_to_dev_keyboard,
 )
 from safe_callbacks import safe_answer
 
@@ -32,8 +33,8 @@ class Intake(StatesGroup):
 
 
 NOTE_TO_DEV_PROMPTS = {
-    "ar": "اكتب رسالتك أو اقتراحك للمطور مباشرة (يمكنك إرفاق صورة أو فيديو):\n\nللتواصل عبر ديسكورد، أضف اليوزر: <code>nvo.user</code>",
-    "en": "Type your message or note for the developer directly (you may attach a photo or video):\n\nTo reach out on Discord, add username: <code>nvo.user</code>",
+    "ar": "اكتب رسالتك أو اقتراحك للمطور مباشرة (يمكنك إرفاق صورة أو فيديو):",
+    "en": "Type your message or note for the developer directly (you may attach a photo or video):",
 }
 
 
@@ -175,7 +176,7 @@ async def start_dev_note(callback: CallbackQuery, state: FSMContext):
     await callback.message.edit_text(
         NOTE_TO_DEV_PROMPTS[language],
         parse_mode=ParseMode.HTML,
-        reply_markup=flow_back_keyboard(language),
+        reply_markup=note_to_dev_keyboard(language),
     )
 
 
@@ -187,7 +188,7 @@ async def receive_dev_note(message: Message, state: FSMContext, bot: Bot):
         await message.answer(
             NOTE_TO_DEV_PROMPTS[language],
             parse_mode=ParseMode.HTML,
-            reply_markup=flow_back_keyboard(language),
+            reply_markup=note_to_dev_keyboard(language),
         )
         return
 
