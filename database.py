@@ -377,3 +377,37 @@ async def get_ticket_summary(days: int = 30, db_path: str | Path = DB_PATH) -> d
         "bug": int(row[2] or 0),
         "suggestion": int(row[3] or 0),
     }
+
+
+async def get_plato_id_stats(
+    days: int | None = 30, db_path: str | Path = DB_PATH
+) -> list[dict[str, int | str]]:
+    """Aggregate ticket counts by trimmed, case-insensitive Plato ID."""
+    async with aiosqlite.connect(str(db_path)) as db:
+        query = "SELECT plato_id, category FROM tickets"
+        params: tuple[str, ...] = ()
+        if days is not None:
+            query += " WHERE created_at >= datetime('now', ?)"
+            params = (f"-{int(days)} days",)
+        query += " ORDER BY id"
+        async with db.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+
+    grouped: dict[str, dict[str, int | str]] = {}
+    for raw_plato_id, category in rows:
+        display = str(raw_plato_id or "").strip() or "(No Plato ID)"
+        normalized = display.casefold() if display != "(No Plato ID)" else ""
+        entry = grouped.setdefault(
+            normalized,
+            {"plato_id": display, "general": 0, "bug": 0, "suggestion": 0, "total": 0},
+        )
+        # Rows are ordered by ticket ID, so later input retains the latest spelling.
+        entry["plato_id"] = display
+        if category in {"general", "bug", "suggestion"}:
+            entry[category] = int(entry[category]) + 1
+            entry["total"] = int(entry["total"]) + 1
+
+    return sorted(
+        grouped.values(),
+        key=lambda item: (-int(item["total"]), str(item["plato_id"]).casefold()),
+    )

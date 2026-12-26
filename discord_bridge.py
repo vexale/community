@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -166,6 +167,20 @@ async def translate_english(text):
     source_text = text[:4500]
     timeout = aiohttp.ClientTimeout(total=20)
 
+    urls = []
+
+    def mask_url(match):
+        urls.append(match.group(0))
+        return f"__URL{len(urls) - 1}__"
+
+    def restore_urls(value):
+        for index, url in enumerate(urls):
+            value = value.replace(f"__URL{index}__", url)
+        return value
+
+    def valid_translation(value):
+        return isinstance(value, str) and bool(value.strip()) and not re.search(r"__URL\d+__", value)
+
     async def request_json(url, params, headers=None):
         for attempt in range(5):
             try:
@@ -182,25 +197,28 @@ async def translate_english(text):
         return None
 
     primary = await request_json(
-        "https://ftapi.pythonanywhere.com/translate",
-        {"sl": "ar", "dl": "en", "text": source_text},
-    )
-    if isinstance(primary, dict):
-        translated = primary.get("destination-text")
-        if isinstance(translated, str) and translated.strip():
-            return translated.strip()
-
-    fallback = await request_json(
         "https://clients5.google.com/translate_a/t",
         {"client": "at", "sl": "ar", "tl": "en", "q": source_text},
         headers={"User-Agent": "Mozilla/5.0"},
     )
-    if isinstance(fallback, list) and fallback:
-        translated = fallback[0]
+    translated = None
+    if isinstance(primary, list) and primary:
+        translated = primary[0]
         if isinstance(translated, list) and translated:
             translated = translated[0]
-        if isinstance(translated, str) and translated.strip():
-            return translated.strip()
+    if valid_translation(translated):
+        return translated.strip()
+
+    masked_text = re.sub(r"https?://[^\s<>\]]+", mask_url, source_text, flags=re.IGNORECASE)
+    fallback = await request_json(
+        "https://ftapi.pythonanywhere.com/translate",
+        {"sl": "ar", "dl": "en", "text": masked_text},
+    )
+    translated = fallback.get("destination-text") if isinstance(fallback, dict) else None
+    if valid_translation(translated):
+        restored = restore_urls(translated.strip())
+        if valid_translation(restored) and all(url in restored for url in urls):
+            return restored
     log.warning("Both translation endpoints failed; retaining original report text")
     await notify_owner("Silent alert: both translation endpoints failed for a report.")
     return "(translation unavailable)"
@@ -249,25 +267,22 @@ async def _private_message(user_id, text, *, alert_on_failure=True):
     from aiogram.client.session.aiohttp import AiohttpSession
     from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
     from config import BOT_TOKEN
-    for attempt in range(5):
+    for attempt in range(8):
         session = AiohttpSession(proxy=_proxy_url())
+        bot = Bot(BOT_TOKEN, session=session)
         try:
-            bot = Bot(BOT_TOKEN, session=session)
             await bot.send_message(user_id, text[:4000])
             return
         except Exception as exc:
             retryable = isinstance(exc, (TelegramRetryAfter, TelegramServerError, TelegramNetworkError)) or _retryable_network_error(exc)
-            if not retryable or attempt == 4:
-                if attempt == 4 and alert_on_failure:
+            if not retryable or attempt == 7:
+                if attempt == 7 and alert_on_failure:
                     await notify_owner(f"Silent alert: Telegram private delivery failed ({type(exc).__name__}).")
                 raise
-            delay = 0.4 * (attempt + 1)
-            retry_after = getattr(exc, "retry_after", None)
-            if retry_after is not None:
-                delay = max(delay, float(retry_after))
+            delay = min(5.0, 0.8 * (attempt + 1))
             await asyncio.sleep(delay)
         finally:
-            await session.close()
+            await bot.session.close()
 
 
 async def notify_owner(text: str) -> None:

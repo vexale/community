@@ -17,7 +17,7 @@ from database import (
     add_channel, add_custom_branch, add_custom_item, delete_channel,
     delete_custom_branch, delete_custom_item, get_custom_item, get_setting, get_users,
     list_channels, list_custom_branches, list_custom_items, move_order,
-    get_ticket_summary, set_setting, update_channel, update_custom_branch, update_custom_item,
+    get_plato_id_stats, get_ticket_summary, set_setting, update_channel, update_custom_branch, update_custom_item,
 )
 from safe_callbacks import safe_answer
 
@@ -64,7 +64,7 @@ def _main_markup() -> InlineKeyboardMarkup:
         [_button("إذاعة للجميع / Broadcast", "admin:broadcast")],
         [_button("Backup DB", "admin:backup")],
         [_button("الصيانة / Maintenance", "admin:maintenance")],
-        [_button("ملخص 30 يومًا / 30-day summary", "admin:summary")],
+        [_button("ملخص 30 يومًا / 30-day summary", "admin:summary"), _button("Plato ID stats", "admin:idstats")],
     ])
 
 
@@ -178,6 +178,44 @@ async def summary_command(message: Message) -> None:
     )
 
 
+def _idstats_chunks(rows: list[dict[str, int | str]], all_time: bool) -> list[str]:
+    period = "All Time" if all_time else "Last 30 Days"
+    header = f"Plato ID Statistics ({period})\nPlato ID | General | Bugs | Suggestions | Total"
+    chunks: list[str] = []
+    current = header
+    for row in rows:
+        line = (
+            f"{row['plato_id']} | {row['general']} | {row['bug']} | "
+            f"{row['suggestion']} | {row['total']}"
+        )
+        if len(current) + 1 + len(line) > 3800:
+            chunks.append(current)
+            current = header + "\n" + line
+        else:
+            current += "\n" + line
+    if current == header and not rows:
+        current += "\nNo ticket submissions found."
+    chunks.append(current)
+    return chunks
+
+
+async def _send_idstats(message: Message, all_time: bool) -> None:
+    rows = await get_plato_id_stats(None if all_time else 30)
+    for chunk in _idstats_chunks(rows, all_time):
+        await message.answer(chunk)
+
+
+@router.message(F.chat.type == "private", F.text.startswith("/idstats"))
+async def idstats_command(message: Message) -> None:
+    if not _owner(message.from_user.id):
+        return
+    parts = message.text.strip().split()
+    if len(parts) > 2 or (len(parts) == 2 and parts[1].lower() != "all"):
+        await message.answer("Usage: /idstats or /idstats all")
+        return
+    await _send_idstats(message, len(parts) == 2)
+
+
 @router.callback_query(F.data.startswith("admin:"))
 async def admin_navigation(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not _owner(callback.from_user.id):
@@ -204,6 +242,11 @@ async def admin_navigation(callback: CallbackQuery, state: FSMContext, bot: Bot)
             f"Suggestions: {summary['suggestion']}",
             reply_markup=_back_markup(),
         )
+        return
+    if data == "admin:idstats":
+        await callback.answer()
+        for chunk in _idstats_chunks(await get_plato_id_stats(30), False):
+            await bot.send_message(callback.from_user.id, chunk)
         return
     if data == "admin:backup":
         db_path = Path(__file__).with_name("community_bot.sqlite3")

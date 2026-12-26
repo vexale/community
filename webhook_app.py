@@ -53,15 +53,23 @@ _fsm_db = _project_dir / "fsm_storage.sqlite3"
 class RetryingAiohttpSession(AiohttpSession):
     """Retry transient Telegram API and proxy failures with a fresh session."""
 
+    @staticmethod
+    def _is_retryable_telegram_error(exc: Exception) -> bool:
+        if isinstance(exc, (TelegramServerError, TelegramNetworkError, aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+            return True
+        details = f"{type(exc).__name__}: {exc}".lower()
+        return any(marker in details for marker in ("proxy", "502", "503", "504", "timeout", "temporarily", "reset", "closed"))
+
     async def make_request(self, bot, method, timeout=None):
-        for attempt in range(5):
+        effective_timeout = timeout or 8
+        for attempt in range(6):
             try:
-                return await super().make_request(bot, method, timeout=timeout)
-            except (TelegramServerError, TelegramNetworkError, aiohttp.ClientError, OSError):
-                if attempt == 4:
+                return await super().make_request(bot, method, timeout=effective_timeout)
+            except Exception as exc:
+                if not self._is_retryable_telegram_error(exc) or attempt == 5:
                     raise
                 await self.close()
-                await asyncio.sleep(0.4 * (attempt + 1))
+                await asyncio.sleep(0.25 * (attempt + 1))
 
 
 class SQLiteFSMStorage(BaseStorage):
@@ -172,6 +180,7 @@ async def _register_webhook(bot: Bot, _dp: Dispatcher) -> bool:
         BotCommand(command="language", description="Change language / تغيير اللغة"),
         BotCommand(command="maintenance", description="Owner: toggle maintenance"),
         BotCommand(command="summary", description="Owner: last 30-day summary"),
+        BotCommand(command="idstats", description="Owner: Plato ID statistics"),
     ])
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     return await bot.set_webhook(
