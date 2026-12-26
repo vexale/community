@@ -162,7 +162,19 @@ def _reopen_confirmation(ticket_id):
 async def translate_english(text):
     if not text:
         return "(media only)"
-    if text.isascii():
+
+    english_words = {
+        "a", "about", "after", "all", "an", "and", "app", "are", "as", "at", "bug",
+        "by", "can", "cannot", "click", "crash", "crashes", "does", "error", "fail",
+        "feedback", "fix", "for", "from", "general", "get", "has", "have", "help",
+        "i", "if", "in", "into", "is", "issue", "it", "login", "make", "my", "need",
+        "no", "not", "of", "on", "or", "please", "problem", "report", "server", "should",
+        "suggestion", "that", "the", "then", "this", "to", "update", "user", "was", "when",
+        "with", "you", "your",
+    }
+    words = re.findall(r"[a-z]+(?:'[a-z]+)?", text.lower())
+    english_ratio = sum(word in english_words for word in words) / len(words) if words else 1.0
+    if text.isascii() and english_ratio >= 0.75:
         return text
     source_text = text[:4500]
     timeout = aiohttp.ClientTimeout(total=20)
@@ -196,9 +208,12 @@ async def translate_english(text):
                 await asyncio.sleep(0.4 * (attempt + 1))
         return None
 
+    # Auto-detection is safe for Arabic, Persian, French, and other languages;
+    # do not force Persian or any non-Arabic text through an Arabic source code.
+    sl_code = "auto"
     primary = await request_json(
         "https://clients5.google.com/translate_a/t",
-        {"client": "at", "sl": "ar", "tl": "en", "q": source_text},
+        {"client": "at", "sl": sl_code, "tl": "en", "q": source_text},
         headers={"User-Agent": "Mozilla/5.0"},
     )
     translated = None
@@ -212,7 +227,7 @@ async def translate_english(text):
     masked_text = re.sub(r"https?://[^\s<>\]]+", mask_url, source_text, flags=re.IGNORECASE)
     fallback = await request_json(
         "https://ftapi.pythonanywhere.com/translate",
-        {"sl": "ar", "dl": "en", "text": masked_text},
+        {"sl": sl_code, "dl": "en", "text": masked_text},
     )
     translated = fallback.get("destination-text") if isinstance(fallback, dict) else None
     if valid_translation(translated):
