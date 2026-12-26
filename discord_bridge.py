@@ -11,12 +11,14 @@ import aiohttp
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
-from config import DISCORD_BOT_TOKEN, DISCORD_BUGS_CHANNEL_ID, DISCORD_GENERAL_CHANNEL_ID, DISCORD_PUBLIC_KEY, DISCORD_SUGGESTIONS_CHANNEL_ID, PROXY_URL
-from database import create_discord_ticket, get_discord_ticket, update_discord_ticket
+from config import DISCORD_BOT_TOKEN, DISCORD_BUGS_CHANNEL_ID, DISCORD_GENERAL_CHANNEL_ID, DISCORD_PUBLIC_KEY, DISCORD_SUGGESTIONS_CHANNEL_ID, OWNER_IDS, PROXY_URL
+from database import create_discord_ticket, get_discord_ticket, get_language, update_discord_ticket
 
 log = logging.getLogger(__name__)
 API = "https://discord.com/api/v10"
 _action_lock = threading.Lock()
+INITIAL_EMBED_COLOR = 0x00B8D9
+ACTIONED_EMBED_COLOR = 0x5865F2
 
 
 def proxy_map():
@@ -51,6 +53,7 @@ async def discord_request(method, path, *, json_data=None, data=None, data_facto
                     body = await resp.text()
                     if resp.status in {429, 502, 503, 504}:
                         if attempt == 4:
+                            await notify_owner(f"Discord connection alert: API {resp.status} during {method}.")
                             raise RuntimeError(f"Discord API {resp.status}: {body[:300]}")
                         retry_after = resp.headers.get("Retry-After", "") if resp.status == 429 else ""
                         try:
@@ -64,31 +67,94 @@ async def discord_request(method, path, *, json_data=None, data=None, data_facto
                     return json.loads(body) if body else None
         except Exception as exc:
             if not _retryable_network_error(exc) or attempt == 4:
+                if attempt == 4 and not str(exc).startswith("Discord API "):
+                    await notify_owner(f"Discord connection alert: {type(exc).__name__} during {method}.")
                 raise
             await asyncio.sleep(0.4 * (attempt + 1))
 
 
 def _embed(ticket):
-    tid, tg_user, username, plato, category, original, translated, channel, message, status, note, created = ticket
+    tid, tg_user, username, plato, category, original, translated, channel, message, status, note, created, activity_log = ticket
     fields = [
         {"name": "Ticket", "value": f"#{tid}", "inline": True},
         {"name": "Plato ID", "value": str(plato)[:1024], "inline": True},
         {"name": "Status", "value": status, "inline": True},
-        {"name": "Original Text", "value": (original or "(media attached)")[:1024], "inline": False},
-        {"name": "English Translation", "value": (translated or "(translation unavailable)")[:1024], "inline": False},
+        {"name": "Report", "value": (original or "(media attached)")[:1024], "inline": False},
     ]
+    if translated and translated != original:
+        fields.append({"name": "English Translation", "value": translated[:1024], "inline": False})
     if note:
         fields.append({"name": "Admin Note", "value": note[:1024], "inline": False})
+    try:
+        history = json.loads(activity_log or "[]")
+    except (TypeError, ValueError):
+        history = []
+    lines = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        action = str(entry.get("action", "Action"))
+        leader = str(entry.get("leader", "Leader"))
+        timestamp = str(entry.get("time", ""))
+        detail = entry.get("text")
+        suffix = f" — {str(detail).replace(chr(10), ' ')[:700]}" if detail else ""
+        lines.append(f"{action}: {leader}{suffix} · {timestamp}")
+    activity_value = "\n".join(lines) or "No activity yet."
+    if len(activity_value) > 1024:
+        activity_value = "…\n" + activity_value[-1022:]
+    fields.append({"name": "Activity Log", "value": activity_value, "inline": False})
     title = {"bug": "Bug Report", "suggestion": "Suggestion", "general": "General Report"}.get(category, "Support Report")
-    return {"title": f"{title} · #{tid}", "color": 0x5865F2, "fields": fields, "timestamp": created}
+    color = ACTIONED_EMBED_COLOR if history else INITIAL_EMBED_COLOR
+    return {"title": f"{title} · #{tid}", "color": color, "fields": fields, "timestamp": created}
 
 
 def _components(ticket_id):
+    return _components_for_status(ticket_id, "Open")
+
+
+def _components_for_status(ticket_id, status):
+    done = status == "Done"
     return [{"type": 1, "components": [
-        {"type": 2, "style": 3, "label": "Done", "custom_id": f"ticket:done:{ticket_id}"},
-        {"type": 2, "style": 2, "label": "Needs Review", "custom_id": f"ticket:review:{ticket_id}"},
-        {"type": 2, "style": 2, "label": "Add Note", "custom_id": f"ticket:note:{ticket_id}"},
+        {"type": 2, "style": 1, "label": "Reopen" if done else "Done", "custom_id": f"ticket:reopen:{ticket_id}" if done else f"ticket:done:{ticket_id}", "disabled": False},
+        {"type": 2, "style": 1, "label": "Needs Review", "custom_id": f"ticket:review:{ticket_id}"},
+        {"type": 2, "style": 1, "label": "Add Note", "custom_id": f"ticket:note:{ticket_id}"},
         {"type": 2, "style": 1, "label": "Reply", "custom_id": f"ticket:reply:{ticket_id}"},
+    ]}]
+
+
+def _leader_name(interaction):
+    member = interaction.get("member") or {}
+    user = member.get("user") or {}
+    return (member.get("nick") or user.get("global_name") or user.get("username") or "Leader").strip()[:100]
+
+
+def _activity_entry(action, leader, text=""):
+    return {"action": action, "leader": leader, "text": text[:1500], "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
+
+
+def _append_activity(existing, entry):
+    try:
+        history = json.loads(existing or "[]")
+    except (TypeError, ValueError):
+        history = []
+    if not isinstance(history, list):
+        history = []
+    history.append(entry)
+    return json.dumps(history, ensure_ascii=False)
+
+
+def _validate_ticket_message(ticket, interaction):
+    message = interaction.get("message") or {}
+    if ticket[7] and interaction.get("channel_id") and str(ticket[7]) != str(interaction["channel_id"]):
+        raise ValueError("This ticket action came from the wrong channel")
+    if ticket[8] and message.get("id") and str(ticket[8]) != str(message["id"]):
+        raise ValueError("This ticket action came from an outdated ticket message")
+
+
+def _reopen_confirmation(ticket_id):
+    return [{"type": 1, "components": [
+        {"type": 2, "style": 1, "label": "Confirm Reopen", "custom_id": f"ticket:reopen_confirm:{ticket_id}"},
+        {"type": 2, "style": 1, "label": "Cancel", "custom_id": f"ticket:reopen_cancel:{ticket_id}"},
     ]}]
 
 
@@ -136,7 +202,8 @@ async def translate_english(text):
         if isinstance(translated, str) and translated.strip():
             return translated.strip()
     log.warning("Both translation endpoints failed; retaining original report text")
-    return text
+    await notify_owner("Silent alert: both translation endpoints failed for a report.")
+    return "(translation unavailable)"
 
 
 async def publish_ticket(ticket_id, category, original, media_bytes=None, filename=None):
@@ -150,8 +217,9 @@ async def publish_ticket(ticket_id, category, original, media_bytes=None, filena
     translated = original
     try:
         translated = await translate_english(original)
-    except Exception:
+    except Exception as exc:
         log.exception("Translation failed for ticket %s", ticket_id)
+        await notify_owner(f"Silent alert: translation failed for ticket #{ticket_id} ({type(exc).__name__}).")
         translated = "(translation unavailable)"
     await update_discord_ticket(ticket_id, translated_text=translated)
     ticket = await get_discord_ticket(ticket_id)
@@ -173,10 +241,10 @@ async def _edit_ticket(ticket_id):
     ticket = await get_discord_ticket(ticket_id)
     if not ticket or not ticket[8] or not ticket[7]:
         return
-    await discord_request("PATCH", f"/channels/{ticket[7]}/messages/{ticket[8]}", json_data={"embeds": [_embed(ticket)], "components": _components(ticket_id)})
+    await discord_request("PATCH", f"/channels/{ticket[7]}/messages/{ticket[8]}", json_data={"embeds": [_embed(ticket)], "components": _components_for_status(ticket_id, ticket[9])})
 
 
-async def _private_message(user_id, text):
+async def _private_message(user_id, text, *, alert_on_failure=True):
     from aiogram import Bot
     from aiogram.client.session.aiohttp import AiohttpSession
     from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
@@ -190,6 +258,8 @@ async def _private_message(user_id, text):
         except Exception as exc:
             retryable = isinstance(exc, (TelegramRetryAfter, TelegramServerError, TelegramNetworkError)) or _retryable_network_error(exc)
             if not retryable or attempt == 4:
+                if attempt == 4 and alert_on_failure:
+                    await notify_owner(f"Silent alert: Telegram private delivery failed ({type(exc).__name__}).")
                 raise
             delay = 0.4 * (attempt + 1)
             retry_after = getattr(exc, "retry_after", None)
@@ -198,6 +268,15 @@ async def _private_message(user_id, text):
             await asyncio.sleep(delay)
         finally:
             await session.close()
+
+
+async def notify_owner(text: str) -> None:
+    """Send operational alerts only to configured owner chats."""
+    for owner_id in OWNER_IDS:
+        try:
+            await _private_message(owner_id, f"Bot alert\n{text}", alert_on_failure=False)
+        except Exception:
+            log.exception("Could not deliver a private owner alert")
 
 
 async def _complete_modal(interaction, content):
@@ -236,20 +315,49 @@ async def _process_action(kind, ticket_id, interaction, value=""):
     ticket = await get_discord_ticket(ticket_id)
     if not ticket:
         raise LookupError(f"Ticket #{ticket_id} was not found")
-    if kind in {"done", "review"}:
-        status = "Done" if kind == "done" else "Needs Review"
-        await update_discord_ticket(ticket_id, status=status)
+    if kind != "reopen_confirm":
+        _validate_ticket_message(ticket, interaction)
+    leader = _leader_name(interaction)
+    if kind == "done":
+        if ticket[9] == "Done":
+            raise ValueError("This ticket is already done")
+        status = "Done"
+        history = _append_activity(ticket[12], _activity_entry("Done", leader))
+        await update_discord_ticket(ticket_id, status=status, activity_log=history)
         await _edit_ticket(ticket_id)
         await _private_message(ticket[1], f"Support update for ticket #{ticket_id}: {status}.")
+    elif kind == "reopen_confirm":
+        if ticket[7] and interaction.get("channel_id") and str(ticket[7]) != str(interaction["channel_id"]):
+            raise ValueError("This ticket action came from the wrong channel")
+        if ticket[9] != "Done":
+            raise ValueError("Only a done ticket can be reopened")
+        history = _append_activity(ticket[12], _activity_entry("Reopen", leader))
+        await update_discord_ticket(ticket_id, status="Open", activity_log=history)
+        await _edit_ticket(ticket_id)
+    elif kind == "review":
+        history = _append_activity(ticket[12], _activity_entry("Needs Review", leader))
+        await update_discord_ticket(ticket_id, status="Needs Review", activity_log=history)
+        await _edit_ticket(ticket_id)
     elif kind == "note":
-        await update_discord_ticket(ticket_id, admin_note=value)
+        value = value.strip()
+        if not value:
+            raise ValueError("The note cannot be empty")
+        history = _append_activity(ticket[12], _activity_entry("Add Note", leader, value))
+        await update_discord_ticket(ticket_id, admin_note=value, activity_log=history)
         await _edit_ticket(ticket_id)
     elif kind == "reply":
-        try:
-            translated_reply = await translate_english(value)
-        except Exception:
-            translated_reply = "(translation unavailable)"
-        await _private_message(ticket[1], f"Support Team · ticket #{ticket_id}\nOriginal: {value}\nEnglish: {translated_reply}")
+        value = value.strip()
+        if not value:
+            raise ValueError("The reply cannot be empty")
+        history = _append_activity(ticket[12], _activity_entry("Reply", leader, value))
+        await update_discord_ticket(ticket_id, activity_log=history)
+        await _edit_ticket(ticket_id)
+        language = await get_language(ticket[1]) or "en"
+        if language == "ar":
+            reply_text = f"رد القائد {leader} · التذكرة #{ticket_id}:\n{value}"
+        else:
+            reply_text = f"Reply from leader {leader} · ticket #{ticket_id}:\n{value}"
+        await _private_message(ticket[1], reply_text)
 
 
 def _background(coro):
@@ -286,8 +394,23 @@ def handle_interaction(payload):
         if not permissions & (0x8 | 0x2000):
             return {"type": 4, "data": {"content": "You need Manage Messages or Administrator permission to manage support tickets.", "flags": 64}}
     if payload.get("type") == 3 and custom.startswith("ticket:"):
-        _, action, raw_id = custom.split(":", 2)
-        ticket_id = int(raw_id)
+        try:
+            _, action, raw_id = custom.split(":", 2)
+            ticket_id = int(raw_id)
+        except (ValueError, TypeError):
+            return {"type": 4, "data": {"content": "Invalid ticket action.", "flags": 64}}
+        if action == "reopen":
+            return {"type": 4, "data": {"content": "Reopening a completed ticket requires confirmation.", "flags": 64, "components": _reopen_confirmation(ticket_id)}}
+        if action == "reopen_cancel":
+            return {"type": 4, "data": {"content": "Reopen cancelled.", "flags": 64}}
+        if action == "reopen_confirm":
+            async def process_reopen():
+                try:
+                    await _process_action("reopen_confirm", ticket_id, payload)
+                except Exception:
+                    log.exception("Deferred ticket reopen failed")
+            _background(process_reopen())
+            return {"type": 6}
         if action in {"note", "reply"}:
             title = "Add Note" if action == "note" else "Reply to User"
             return {"type": 9, "data": {"custom_id": f"ticketmodal:{action}:{ticket_id}", "title": title, "components": [{"type": 1, "components": [{"type": 4, "custom_id": "text", "label": title, "style": 2, "min_length": 1, "max_length": 1500, "required": True}]}]}}

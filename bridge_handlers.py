@@ -11,8 +11,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from config import DEV_NOTE_CHANNEL_ID, REPORTS_CHANNEL_ID
-from database import create_discord_ticket, get_language, list_custom_items, register_user, save_ticket
-from discord_bridge import publish_ticket
+from database import create_discord_ticket, get_language, get_setting, list_custom_items, register_user, save_ticket, submission_wait_seconds
+from discord_bridge import notify_owner, publish_ticket
 from handlers import _main_text, _post_anonymous_report
 from keyboards import (
     flow_back_keyboard,
@@ -80,6 +80,14 @@ async def clear_intake_for_command(message: Message, state: FSMContext):
 async def start_intake(callback: CallbackQuery, state: FSMContext):
     language = await get_language(callback.from_user.id) or "en"
     category = callback.data.split(":", 1)[1]
+    if await get_setting("maintenance_mode", "0") == "1":
+        await state.clear()
+        await safe_answer(callback)
+        await callback.message.edit_text(
+            "النظام تحت الصيانة حاليًا. حاول لاحقًا." if language == "ar" else "The system is currently under maintenance. Please try again later.",
+            reply_markup=main_menu_return_keyboard(language),
+        )
+        return
     await state.clear()
     await state.update_data(category=category, language=language)
     await state.set_state(Intake.plato_id)
@@ -111,6 +119,13 @@ async def receive_plato(message: Message, state: FSMContext):
 async def receive_description(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     language = data.get("language", "en")
+    if await get_setting("maintenance_mode", "0") == "1":
+        await state.clear()
+        await message.answer(
+            "النظام تحت الصيانة حاليًا. حاول لاحقًا." if language == "ar" else "The system is currently under maintenance. Please try again later.",
+            reply_markup=main_menu_return_keyboard(language),
+        )
+        return
     text = (message.text or message.caption or "").strip()
     file_id, filename = _submission_media(message)
     if not text and not file_id:
@@ -122,6 +137,17 @@ async def receive_description(message: Message, state: FSMContext, bot: Bot):
     if not REPORTS_CHANNEL_ID:
         await message.answer("وجهة التقارير غير مضبوطة." if language == "ar" else "The Telegram reports channel is not configured.")
         await state.clear()
+        return
+
+    wait_seconds = await submission_wait_seconds(message.from_user.id)
+    if wait_seconds:
+        minutes, seconds = divmod(wait_seconds, 60)
+        wait_text = f"{minutes}m {seconds}s" if minutes else f"{seconds}s"
+        await state.clear()
+        await message.answer(
+            f"يرجى الانتظار {wait_text} قبل إرسال بلاغ آخر." if language == "ar" else f"Please wait {wait_text} before submitting another ticket.",
+            reply_markup=main_menu_return_keyboard(language),
+        )
         return
 
     try:
@@ -152,6 +178,10 @@ async def receive_description(message: Message, state: FSMContext, bot: Bot):
         await _post_anonymous_report(bot, message, card, category)
     except Exception:
         log.exception("Could not complete Discord/Telegram delivery for a report")
+        try:
+            await notify_owner(f"Silent alert: ticket delivery failed for category {data.get('category', 'unknown')}.")
+        except Exception:
+            log.exception("Could not send the ticket delivery alert")
         await state.clear()
         await message.answer(
             "تعذر الإرسال إلى وجهات الدعم حاليًا. حاول مجددًا لاحقًا." if language == "ar" else "Submission could not be delivered to the support channels. Please try again later.",
@@ -160,8 +190,13 @@ async def receive_description(message: Message, state: FSMContext, bot: Bot):
         return
 
     await state.clear()
+    category_label = {
+        "bug": ("مشكلة تقنية", "Bug / Issue"),
+        "suggestion": ("اقتراح", "Suggestion"),
+        "general": ("ملاحظات عامة", "General Feedback"),
+    }[data["category"]]
     await message.answer(
-        f"تم إرسال البلاغ #{ticket_id} إلى فريق الدعم، شكرًا لك." if language == "ar" else f"Your ticket #{ticket_id} was sent to the support team. Thank you.",
+        f"تم إرسال {category_label[0]} #{ticket_id} إلى فريق الدعم، شكرًا لك." if language == "ar" else f"Your {category_label[1]} ticket #{ticket_id} was sent to the support team. Thank you.",
         reply_markup=main_menu_return_keyboard(language),
     )
 

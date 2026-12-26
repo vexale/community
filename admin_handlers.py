@@ -17,7 +17,7 @@ from database import (
     add_channel, add_custom_branch, add_custom_item, delete_channel,
     delete_custom_branch, delete_custom_item, get_custom_item, get_setting, get_users,
     list_channels, list_custom_branches, list_custom_items, move_order,
-    set_setting, update_channel, update_custom_branch, update_custom_item,
+    get_ticket_summary, set_setting, update_channel, update_custom_branch, update_custom_item,
 )
 from safe_callbacks import safe_answer
 
@@ -63,6 +63,8 @@ def _main_markup() -> InlineKeyboardMarkup:
         [_button("إدارة العناصر والأوامر / Manage Items", "admin:items")],
         [_button("إذاعة للجميع / Broadcast", "admin:broadcast")],
         [_button("Backup DB", "admin:backup")],
+        [_button("الصيانة / Maintenance", "admin:maintenance")],
+        [_button("ملخص 30 يومًا / 30-day summary", "admin:summary")],
     ])
 
 
@@ -149,6 +151,33 @@ async def admin_command(message: Message, state: FSMContext) -> None:
     await message.answer("<b>لوحة الإدارة / Admin Panel</b>", reply_markup=_main_markup())
 
 
+@router.message(F.text == "/maintenance", F.chat.type == "private")
+async def maintenance_command(message: Message, state: FSMContext) -> None:
+    if not _owner(message.from_user.id):
+        return
+    await state.clear()
+    current = await get_setting("maintenance_mode", "0")
+    enabled = current != "1"
+    await set_setting("maintenance_mode", "1" if enabled else "0")
+    await message.answer(
+        "Maintenance Mode: ON. New ticket intake is paused." if enabled else "Maintenance Mode: OFF. New ticket intake is open."
+    )
+
+
+@router.message(F.text == "/summary", F.chat.type == "private")
+async def summary_command(message: Message) -> None:
+    if not _owner(message.from_user.id):
+        return
+    summary = await get_ticket_summary(30)
+    await message.answer(
+        "Last 30 Days Summary\n"
+        f"Total users: {summary['users']}\n"
+        f"General feedback: {summary['general']}\n"
+        f"Bug / issue: {summary['bug']}\n"
+        f"Suggestions: {summary['suggestion']}"
+    )
+
+
 @router.callback_query(F.data.startswith("admin:"))
 async def admin_navigation(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not _owner(callback.from_user.id):
@@ -157,6 +186,25 @@ async def admin_navigation(callback: CallbackQuery, state: FSMContext, bot: Bot)
     data, message = callback.data, callback.message
     if data == "admin:back":
         await state.clear(); await callback.answer(); await _show_admin(message); return
+    if data == "admin:maintenance":
+        current = await get_setting("maintenance_mode", "0")
+        enabled = current != "1"
+        await set_setting("maintenance_mode", "1" if enabled else "0")
+        await callback.answer("Maintenance ON" if enabled else "Maintenance OFF")
+        await _show_admin(message)
+        return
+    if data == "admin:summary":
+        summary = await get_ticket_summary(30)
+        await callback.answer()
+        await message.edit_text(
+            "Last 30 Days Summary\n"
+            f"Total users: {summary['users']}\n"
+            f"General feedback: {summary['general']}\n"
+            f"Bug / issue: {summary['bug']}\n"
+            f"Suggestions: {summary['suggestion']}",
+            reply_markup=_back_markup(),
+        )
+        return
     if data == "admin:backup":
         db_path = Path(__file__).with_name("community_bot.sqlite3")
         if not db_path.exists():

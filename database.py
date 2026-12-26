@@ -21,7 +21,12 @@ async def init_db(db_path: str | Path = DB_PATH) -> None:
             tg_username TEXT, plato_id TEXT NOT NULL, category TEXT NOT NULL,
             original_text TEXT, translated_text TEXT, discord_channel_id INTEGER,
             discord_message_id INTEGER, status TEXT NOT NULL DEFAULT 'Open',
-            admin_note TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            admin_note TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            activity_log TEXT NOT NULL DEFAULT '[]')""")
+        async with db.execute("PRAGMA table_info(tickets)") as cursor:
+            ticket_columns = {row[1] async for row in cursor}
+        if "activity_log" not in ticket_columns:
+            await db.execute("ALTER TABLE tickets ADD COLUMN activity_log TEXT NOT NULL DEFAULT '[]'")
         await db.execute("INSERT OR IGNORE INTO sqlite_sequence(name,seq) VALUES('tickets',100)")
         await db.execute("""CREATE TABLE IF NOT EXISTS telegram_reply_tickets (
             forwarded_msg_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
@@ -320,15 +325,55 @@ async def create_discord_ticket(tg_user_id: int, tg_username: str, plato_id: str
 
 async def get_discord_ticket(ticket_id: int, db_path: str | Path = DB_PATH):
     async with aiosqlite.connect(str(db_path)) as db:
-        async with db.execute("SELECT id,tg_user_id,tg_username,plato_id,category,original_text,translated_text,discord_channel_id,discord_message_id,status,admin_note,created_at FROM tickets WHERE id=?", (ticket_id,)) as cur:
+        async with db.execute("SELECT id,tg_user_id,tg_username,plato_id,category,original_text,translated_text,discord_channel_id,discord_message_id,status,admin_note,created_at,activity_log FROM tickets WHERE id=?", (ticket_id,)) as cur:
             return await cur.fetchone()
 
 
 async def update_discord_ticket(ticket_id: int, db_path: str | Path = DB_PATH, **fields) -> None:
-    allowed = {"translated_text", "discord_channel_id", "discord_message_id", "status", "admin_note"}
+    allowed = {"translated_text", "discord_channel_id", "discord_message_id", "status", "admin_note", "activity_log"}
     if not fields or not set(fields).issubset(allowed):
         raise ValueError("unsupported ticket fields")
     sql = ",".join(f"{name}=?" for name in fields)
     async with aiosqlite.connect(str(db_path)) as db:
         await db.execute(f"UPDATE tickets SET {sql} WHERE id=?", (*fields.values(), ticket_id))
         await db.commit()
+
+
+async def submission_wait_seconds(
+    user_id: int, cooldown_seconds: int = 180, db_path: str | Path = DB_PATH
+) -> int:
+    """Return remaining cooldown after the user's most recent ticket, if any."""
+    async with aiosqlite.connect(str(db_path)) as db:
+        async with db.execute(
+            """SELECT COALESCE(
+                       CAST((julianday('now') - julianday(created_at)) * 86400 AS INTEGER),
+                       ?
+                   )
+                   FROM tickets WHERE tg_user_id = ? ORDER BY id DESC LIMIT 1""",
+            (cooldown_seconds, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+    if not row:
+        return 0
+    return max(0, cooldown_seconds - max(0, int(row[0])))
+
+
+async def get_ticket_summary(days: int = 30, db_path: str | Path = DB_PATH) -> dict[str, int]:
+    """Return distinct users and category counts for the requested recent period."""
+    async with aiosqlite.connect(str(db_path)) as db:
+        async with db.execute(
+            """SELECT COUNT(DISTINCT tg_user_id),
+                      SUM(CASE WHEN category = 'general' THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN category = 'bug' THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN category = 'suggestion' THEN 1 ELSE 0 END)
+               FROM tickets
+               WHERE created_at >= datetime('now', ?)""",
+            (f"-{int(days)} days",),
+        ) as cursor:
+            row = await cursor.fetchone()
+    return {
+        "users": int(row[0] or 0),
+        "general": int(row[1] or 0),
+        "bug": int(row[2] or 0),
+        "suggestion": int(row[3] or 0),
+    }

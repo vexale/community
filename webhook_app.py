@@ -170,6 +170,8 @@ async def _register_webhook(bot: Bot, _dp: Dispatcher) -> bool:
     await bot.set_my_commands([
         BotCommand(command="start", description="Start / الرئيسية"),
         BotCommand(command="language", description="Change language / تغيير اللغة"),
+        BotCommand(command="maintenance", description="Owner: toggle maintenance"),
+        BotCommand(command="summary", description="Owner: last 30-day summary"),
     ])
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     return await bot.set_webhook(
