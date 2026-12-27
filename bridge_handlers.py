@@ -1,4 +1,5 @@
 """Telegram intake wizard for Discord-routed reports and anonymous dev notes."""
+import asyncio
 from html import escape
 from io import BytesIO
 import logging
@@ -11,7 +12,11 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from config import DEV_NOTE_CHANNEL_ID, REPORTS_CHANNEL_ID
-from database import create_discord_ticket, get_language, get_setting, list_custom_items, register_user, save_ticket, submission_wait_seconds
+from database import (
+    claim_album_items, create_discord_ticket, delete_album_items, get_language,
+    get_setting, list_custom_items, register_user, release_album_items, save_ticket,
+    stage_album_item, submission_wait_seconds,
+)
 from discord_bridge import notify_owner, publish_ticket
 from handlers import _main_text, _post_anonymous_report
 from keyboards import (
@@ -46,6 +51,14 @@ def _submission_media(message: Message) -> tuple[str | None, str | None]:
     if message.document and (message.document.mime_type or "").startswith(("image/", "video/")):
         return message.document.file_id, message.document.file_name or "report.bin"
     return None, None
+
+
+def _submission_media_type(message: Message) -> str | None:
+    if message.photo:
+        return "photo"
+    if message.video:
+        return "video"
+    return None
 
 
 async def _send_main_menu(message: Message, language: str) -> None:
@@ -139,8 +152,38 @@ async def receive_description(message: Message, state: FSMContext, bot: Bot):
         await state.clear()
         return
 
+    album_items = None
+    album_key = None
+    if message.media_group_id and _submission_media_type(message):
+        media_type = _submission_media_type(message)
+        file_id, filename = _submission_media(message)
+        album_key = f"{message.chat.id}:{message.media_group_id}"
+        await stage_album_item(
+            album_key=album_key,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            user_id=message.from_user.id,
+            username=message.from_user.username or "",
+            category=data["category"],
+            plato_id=data["plato_id"],
+            language=language,
+            caption=(message.caption or "").strip(),
+            file_id=file_id or "",
+            filename=filename or "report.bin",
+            media_type=media_type,
+        )
+        await asyncio.sleep(1.2)
+        album_items = await claim_album_items(album_key)
+        if not album_items:
+            return
+        text = next((row[8] for row in album_items if row[8]), "")
+        file_id = album_items[0][9]
+        filename = album_items[0][10]
+
     wait_seconds = await submission_wait_seconds(message.from_user.id)
     if wait_seconds:
+        if album_key:
+            await release_album_items(album_key)
         minutes, seconds = divmod(wait_seconds, 60)
         wait_text = f"{minutes}m {seconds}s" if minutes else f"{seconds}s"
         await state.clear()
@@ -151,8 +194,14 @@ async def receive_description(message: Message, state: FSMContext, bot: Bot):
         return
 
     try:
-        media = None
-        if file_id:
+        media = [] if album_items else None
+        if album_items:
+            for item in album_items:
+                buffer = BytesIO()
+                await bot.download(item[9], destination=buffer)
+                buffer.seek(0)
+                media.append((buffer, item[10]))
+        elif file_id:
             media = BytesIO()
             await bot.download(file_id, destination=media)
             media.seek(0)
@@ -175,13 +224,17 @@ async def receive_description(message: Message, state: FSMContext, bot: Bot):
             f"<b>Plato ID:</b> {escape(data['plato_id'])}\n"
             f"<b>{'الوصف' if language == 'ar' else 'Description'}:</b> {escape(text or '(media attached)')}"
         )
-        await _post_anonymous_report(bot, message, card, category)
+        await _post_anonymous_report(bot, message, card, category, media_items=album_items)
+        if album_key:
+            await delete_album_items(album_key)
     except Exception:
         log.exception("Could not complete Discord/Telegram delivery for a report")
         try:
             await notify_owner(f"Silent alert: ticket delivery failed for category {data.get('category', 'unknown')}.")
         except Exception:
             log.exception("Could not send the ticket delivery alert")
+        if album_key:
+            await release_album_items(album_key)
         await state.clear()
         await message.answer(
             "تعذر الإرسال إلى وجهات الدعم حاليًا. حاول مجددًا لاحقًا." if language == "ar" else "Submission could not be delivered to the support channels. Please try again later.",

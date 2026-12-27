@@ -83,6 +83,28 @@ async def init_db(db_path: str | Path = DB_PATH) -> None:
                 sort_order INTEGER NOT NULL DEFAULT 0
             )"""
         )
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS telegram_album_items (
+                album_key TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL,
+                plato_id TEXT NOT NULL,
+                language TEXT NOT NULL DEFAULT 'en',
+                caption TEXT NOT NULL DEFAULT '',
+                file_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                media_type TEXT NOT NULL CHECK(media_type IN ('photo', 'video')),
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
+                claimed_at TEXT,
+                PRIMARY KEY (chat_id, message_id)
+            )"""
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_telegram_album_items_key ON telegram_album_items(album_key, created_at)"
+        )
         await db.commit()
 
 
@@ -356,6 +378,95 @@ async def submission_wait_seconds(
     if not row:
         return 0
     return max(0, cooldown_seconds - max(0, int(row[0])))
+
+
+async def stage_album_item(
+    *,
+    album_key: str,
+    chat_id: int,
+    message_id: int,
+    user_id: int,
+    username: str,
+    category: str,
+    plato_id: str,
+    language: str,
+    caption: str,
+    file_id: str,
+    filename: str,
+    media_type: str,
+    db_path: str | Path = DB_PATH,
+) -> None:
+    """Persist one album item's Telegram file ID; never persist binary media."""
+    async with aiosqlite.connect(str(db_path), timeout=30) as db:
+        await db.execute(
+            """INSERT OR IGNORE INTO telegram_album_items
+               (album_key, chat_id, message_id, user_id, username, category,
+                plato_id, language, caption, file_id, filename, media_type)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (album_key, chat_id, message_id, user_id, username, category,
+             plato_id, language, caption, file_id, filename, media_type),
+        )
+        await db.commit()
+
+
+async def claim_album_items(
+    album_key: str,
+    db_path: str | Path = DB_PATH,
+    settle_seconds: int = 1,
+) -> list[tuple]:
+    """Atomically claim a settled album, returning rows in Telegram order."""
+    async with aiosqlite.connect(str(db_path), timeout=30) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(
+            "DELETE FROM telegram_album_items WHERE created_at < datetime('now', '-1 hour')"
+        )
+        async with db.execute(
+            """SELECT album_key, chat_id, message_id, user_id, username, category,
+                      plato_id, language, caption, file_id, filename, media_type,
+                      created_at, claimed_at
+               FROM telegram_album_items
+               WHERE album_key = ?
+                 AND (claimed_at IS NULL OR claimed_at < datetime('now', '-10 minutes'))
+               ORDER BY message_id""",
+            (album_key,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        if not rows or await _album_is_still_arriving(db, album_key, settle_seconds):
+            await db.commit()
+            return []
+        await db.execute(
+            """UPDATE telegram_album_items
+               SET claimed_at = CURRENT_TIMESTAMP
+               WHERE album_key = ?
+                 AND (claimed_at IS NULL OR claimed_at < datetime('now', '-10 minutes'))""",
+            (album_key,),
+        )
+        await db.commit()
+        return rows
+
+
+async def _album_is_still_arriving(db, album_key: str, settle_seconds: int) -> bool:
+    async with db.execute(
+        """SELECT 1 FROM telegram_album_items
+           WHERE album_key = ?
+             AND julianday(created_at) >= julianday('now') - (? / 86400.0)
+           LIMIT 1""",
+        (album_key, max(0, int(settle_seconds))),
+    ) as cursor:
+        return await cursor.fetchone() is not None
+
+
+async def delete_album_items(album_key: str, db_path: str | Path = DB_PATH) -> None:
+    async with aiosqlite.connect(str(db_path), timeout=30) as db:
+        await db.execute("DELETE FROM telegram_album_items WHERE album_key = ?", (album_key,))
+        await db.commit()
+
+
+async def release_album_items(album_key: str, db_path: str | Path = DB_PATH) -> None:
+    """Make a failed dispatch retryable without duplicating a successful claim."""
+    async with aiosqlite.connect(str(db_path), timeout=30) as db:
+        await db.execute("UPDATE telegram_album_items SET claimed_at = NULL WHERE album_key = ?", (album_key,))
+        await db.commit()
 
 
 async def get_ticket_summary(days: int = 30, db_path: str | Path = DB_PATH) -> dict[str, int]:

@@ -5,7 +5,10 @@ from html import escape
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
+    InputMediaVideo, Message,
+)
 
 from config import DEV_NOTE_CHANNEL_ID, REPORTS_CHANNEL_ID
 from database import (
@@ -73,14 +76,23 @@ async def _edit_saved_prompt(state: FSMContext, bot: Bot, text: str, language: s
 
 
 async def _post_anonymous_report(
-    bot: Bot, message: Message, card: str, ticket_type: str
+    bot: Bot, message: Message, card: str, ticket_type: str, media_items: list[tuple] | None = None
 ) -> None:
     """Post an anonymous report card and optional media; map each post for replies."""
     if not REPORTS_CHANNEL_ID:
         raise RuntimeError("REPORTS_CHANNEL_ID is not configured")
     posted = await bot.send_message(REPORTS_CHANNEL_ID, card)
     await save_ticket(posted.message_id, REPORTS_CHANNEL_ID, message.from_user.id, ticket_type)
-    if _has_media(message):
+    if media_items:
+        media = []
+        for item in media_items:
+            _album_key, _chat_id, _message_id, _user_id, _username, _category, _plato_id, _language, caption, file_id, filename, media_type, _created_at, _claimed_at = item
+            media_class = InputMediaPhoto if media_type == "photo" else InputMediaVideo
+            media.append(media_class(media=file_id, caption=caption or None))
+        copied = await bot.send_media_group(REPORTS_CHANNEL_ID, media=media)
+        for copied_message in copied:
+            await save_ticket(copied_message.message_id, REPORTS_CHANNEL_ID, message.from_user.id, ticket_type)
+    elif _has_media(message):
         copied = await bot.copy_message(REPORTS_CHANNEL_ID, message.chat.id, message.message_id)
         await save_ticket(copied.message_id, REPORTS_CHANNEL_ID, message.from_user.id, ticket_type)
 

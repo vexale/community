@@ -18,7 +18,7 @@ from database import create_discord_ticket, get_discord_ticket, get_language, up
 log = logging.getLogger(__name__)
 API = "https://discord.com/api/v10"
 _action_lock = threading.Lock()
-INITIAL_EMBED_COLOR = 0x00B8D9
+INITIAL_EMBED_COLOR = 0xED4245
 ACTIONED_EMBED_COLOR = 0x5865F2
 
 
@@ -257,16 +257,45 @@ async def publish_ticket(ticket_id, category, original, media_bytes=None, filena
     await update_discord_ticket(ticket_id, translated_text=translated)
     ticket = await get_discord_ticket(ticket_id)
     payload = {"embeds": [_embed(ticket)], "components": _components(ticket_id)}
-    if media_bytes:
-        file_payload = media_bytes.getvalue() if hasattr(media_bytes, "getvalue") else media_bytes
-        def make_form():
-            form = aiohttp.FormData()
-            form.add_field("payload_json", json.dumps(payload), content_type="application/json")
-            form.add_field("files[0]", file_payload, filename=filename or "attachment.bin", content_type="application/octet-stream")
-            return form
-        result = await discord_request("POST", f"/channels/{target}/messages", data_factory=make_form)
-    else:
+    if not media_bytes:
         result = await discord_request("POST", f"/channels/{target}/messages", json_data=payload)
+    else:
+        attachments = media_bytes if isinstance(media_bytes, list) else [(media_bytes, filename or "attachment.bin")]
+        chunks = []
+        current = []
+        current_size = 0
+        for item, item_name in attachments:
+            file_payload = item.getvalue() if hasattr(item, "getvalue") else item
+            if current and (len(current) >= 10 or current_size + len(file_payload) > 24 * 1024 * 1024):
+                chunks.append(current)
+                current = []
+                current_size = 0
+            current.append((file_payload, item_name or "attachment.bin"))
+            current_size += len(file_payload)
+        if current:
+            chunks.append(current)
+
+        def make_form(chunk, chunk_payload):
+            form = aiohttp.FormData()
+            form.add_field("payload_json", json.dumps(chunk_payload), content_type="application/json")
+            for index, (file_payload, item_name) in enumerate(chunk):
+                form.add_field(
+                    f"files[{index}]", file_payload, filename=item_name,
+                    content_type="application/octet-stream",
+                )
+            return form
+
+        result = await discord_request(
+            "POST", f"/channels/{target}/messages",
+            data_factory=lambda: make_form(chunks[0], payload),
+        )
+        for chunk in chunks[1:]:
+            await discord_request(
+                "POST", f"/channels/{target}/messages",
+                data_factory=lambda chunk=chunk: make_form(
+                    chunk, {"content": f"Additional attachments for ticket #{ticket_id}."}
+                ),
+            )
     await update_discord_ticket(ticket_id, discord_channel_id=int(target), discord_message_id=int(result["id"]))
 
 
